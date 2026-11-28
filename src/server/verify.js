@@ -1252,7 +1252,10 @@ export class Verifier {
     const annWarnings = check.annotationErrors.filter((e) => fileSet.has(e.file) && e.severity === 'warning');
     for (const w of annWarnings) feedback.warnings.push(`${w.file}:${w.line} ${w.message}`);
     const failed = check.units.filter((u) => !u.compiled);
-    const target = check.units.flatMap((u) => u.functions.map((f) => ({ ...f, file: u.file }))).find((f) => f.id === targetId);
+    // A function defined in a header is emitted by every includer that instantiates it, sometimes
+    // with other template arguments: judge it by its best copy, as main records it (bestResults).
+    const best = bestResults(check).get(targetId);
+    const target = best ? { ...best.f, file: best.unit } : undefined;
     const regressions = failed.length || allowRegressions ? [] : this.regressions(check, files);
 
     feedback.target = target ?? null;

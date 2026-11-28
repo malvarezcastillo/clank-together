@@ -224,6 +224,14 @@ test('evaluate routes results', () => {
   assert.match(deleting.feedback.summary, /no-decompile/);
 });
 
+test('a header function is judged by its best copy among the units that emit it', () => {
+  const unit = (file, status, score) => ({ file, compiled: true, lintErrors: [], unannotated: [], functions: [{ id: 'fn_00001', status, score, relocations: [] }] });
+  const check = { annotationErrors: [], units: [unit('src/other.cpp', STATUS.MISMATCH, 0.67), unit('src/owner.cpp', STATUS.EXACT, 1)] };
+  const r = ctx.verifier.evaluate({ check, rec: { conflicts: [], unknown: [], learned: [] }, targetId: 'fn_00001', files: { 'src/a.h': '' }, changedHeaders: ['src/a.h'] });
+  assert.equal(r.state, 'approved', 'another instantiation in an includer does not decide');
+  assert.equal(r.feedback.target.file, 'src/owner.cpp');
+});
+
 test('regressions are detected against func_status', () => {
   ctx.store.run(`INSERT INTO func_status (symbol_id, file, status, score, commit_hash, updated_at) VALUES ('fn_00002', 'src/a.cpp', 'exact', 1, 'x', 0)`);
   const check = { annotationErrors: [], units: [{ file: 'src/a.cpp', compiled: true, lintErrors: [], functions: [{ id: 'fn_00002', status: STATUS.MISMATCH, score: 0.5 }], unannotated: [] }] };
