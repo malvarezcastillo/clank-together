@@ -25,6 +25,7 @@ import { returnBatch, batchAttempts, settleBatch, holdFor, AUTHOR_HOLD_MS } from
 import { analyzeInWorkers, bindGlobalsInWorkers } from './analyze.js';
 import { foldedErrors } from '../shared/folded.js';
 import { virtualizedChanges } from '../shared/virtualized.js';
+import { x86InsnLength } from '../shared/x86len.js';
 import { hasRole } from './accounts.js';
 
 // A batch whose verification compiles more units than this is big (it changes a widely used header).
@@ -77,7 +78,7 @@ function ownFiles(files, vendored) {
   return Object.fromEntries(Object.entries(files).filter(([f, text]) => typeof text !== 'string' || !isPinnedVendored(f, text, vendored)));
 }
 
-// The longest prologue a protector stub keeps before it jumps into the virtual machine.
+// How far to walk a function of unknown size looking for its jump into the virtual machine.
 const STUB_MAX = 96;
 
 /**
@@ -104,24 +105,30 @@ export function virtualizedMarker(files, symbolId) {
 }
 
 /**
- * Whether the original at `addr` is a protector stub: within its first STUB_MAX bytes a jmp rel32
- * (E9) leaves for a section whose bytes are not in the file (the virtual machine fills it at load).
- * The marker may only stand on functions whose real body the binary does not contain.
+ * Whether the original at `addr` is a protector stub: walking its instructions from the entry, a
+ * jmp or jcc rel32 leaves for a section whose bytes are not in the file (the virtual machine fills
+ * it at load). Only bytes that begin a decoded instruction count: an E9 inside another instruction
+ * (IMUL ECX is F7 E9, SHR ECX,1 is D1 E9) is not a jump. The marker may only stand on functions
+ * whose real body the binary does not contain.
  */
 export function isVirtualizedStub(pe, addr, size) {
-  const len = Math.min(size || STUB_MAX, STUB_MAX);
+  const len = size || STUB_MAX;
   let bytes;
   try {
-    bytes = pe.read(addr, len + 4);
+    bytes = pe.read(addr, len + 16);
   } catch {
     return false;
   }
-  for (let i = 0; i < len; i++) {
-    if (bytes[i] !== 0xe9) continue;
-    const dest = addr + i + 5 + bytes.readInt32LE(i + 1);
-    const s = pe.sectionForVa(dest);
-    if (!s || s === pe.sectionForVa(addr)) continue;
-    if (dest - pe.imageBase - s.rva >= s.rawSize) return true;
+  for (let i = 0; i < len; ) {
+    const n = x86InsnLength(bytes, i);
+    if (!n) return false;
+    const rel = bytes[i] === 0xe9 ? 1 : bytes[i] === 0x0f && (bytes[i + 1] & 0xf0) === 0x80 ? 2 : 0;
+    if (rel) {
+      const dest = addr + i + rel + 4 + bytes.readInt32LE(i + rel);
+      const s = pe.sectionForVa(dest);
+      if (s && s !== pe.sectionForVa(addr) && dest - pe.imageBase - s.rva >= s.rawSize) return true;
+    }
+    i += n;
   }
   return false;
 }
