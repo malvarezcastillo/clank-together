@@ -5,7 +5,7 @@ import { now, hardReferenceConflicts, recordFunctionStatus } from './db.js';
 import { hasRole } from './accounts.js';
 import { STATUS, resolvedEffectiveHash, isCompilerGenerated } from '../shared/compare.js';
 import { reconcile } from '../shared/reconcile.js';
-import { returnBatch, batchAttempts, settleBatch, retireSentBack, LIVE_STATES, holdFor } from './batches.js';
+import { returnBatch, batchAttempts, settleBatch, retireSentBack, finishMatched, LIVE_STATES, holdFor } from './batches.js';
 import { withoutFunctions, functionRegions } from './split.js';
 import { addUnitsToCompileCommands, isUnit } from '../shared/project.js';
 import { RANK, bestResults, BIG_BATCH, BUILD_READY, BuildRetryError, deferBuild, clearBuildRetry, boundAddresses, virtualizedSummary } from './verify.js';
@@ -34,10 +34,23 @@ export class Merger {
     this.started = true;
     try {
       if (this.repo) this.skipLinkageInstantiations(this.repo.head());
+      this.finishMatchedTasks();
     } catch (e) {
       this.log?.error?.(`linkage prelude sweep: ${e.message}`);
     }
     this.timer = setInterval(() => { try { this.pump(); } catch (e) { console.error(`merge pump: ${e.message}`); } }, 3000);
+  }
+
+  /** Tasks still open although main already builds their function byte-identical (batches.js finishMatched). */
+  finishMatchedTasks() {
+    const rows = this.store.all(`SELECT DISTINCT t.symbol_id FROM tasks t JOIN func_status fs ON fs.symbol_id = t.symbol_id
+      WHERE t.state IN ('open', 'needs_cleanup', 'hard') AND fs.status IN ('exact', 'match_unresolved')`);
+    let n = 0;
+    this.store.tx(() => {
+      for (const r of rows) n += finishMatched(this.store, r.symbol_id, `${r.symbol_id} already matches on main; this attempt is no longer needed`);
+    });
+    if (n) this.log?.info?.(`${n} task(s) closed: main already builds their function byte-identical`);
+    return n;
   }
 
   stop() {
@@ -687,11 +700,7 @@ export class Merger {
       recordFunctionStatus(this.store, f, unit, { commit, version: comparisonVersion ?? v.id, effectiveHash: resolvedEffectiveHash(f, addressOf), hardConflicts, confirmed: confirmedIds.has(id) });
       if (f.demangled) this.store.run('UPDATE symbols SET name = ? WHERE id = ? AND name IS NULL', f.demangled, f.id);
       this.store.run('UPDATE symbols SET unit = ? WHERE id = ? AND unit IS NULL', unit, f.id);
-      if (f.status === STATUS.EXACT || f.status === STATUS.UNRESOLVED) {
-        const finished = this.store.all(`SELECT id FROM tasks WHERE symbol_id = ? AND state IN ('open', 'needs_cleanup', 'hard')`, f.id);
-        this.store.run(`UPDATE tasks SET state = 'done', updated_at = ? WHERE symbol_id = ? AND state IN ('open', 'needs_cleanup', 'hard')`, now(), f.id);
-        for (const t of finished) retireSentBack(this.store, t.id, `${f.id} matches on main as of ${commit.slice(0, 10)}; this attempt is no longer needed`);
-      }
+      if (f.status === STATUS.EXACT || f.status === STATUS.UNRESOLVED) finishMatched(this.store, f.id, `${f.id} matches on main as of ${commit.slice(0, 10)}; this attempt is no longer needed`);
     }
     this.clearRemovedStatuses(check, commit, userId);
     for (const l of rec.learned) this.store.run('UPDATE symbols SET decorated = ? WHERE id = ? AND decorated IS NULL', l.decorated, l.id);

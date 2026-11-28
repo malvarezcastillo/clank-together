@@ -21,7 +21,7 @@ import { globalViolations } from './globals.js';
 import { functionRegions } from './split.js';
 import { className } from './grouping.js';
 import { now, hardReferenceConflicts, recordFunctionStatus } from './db.js';
-import { returnBatch, batchAttempts, settleBatch, holdFor, AUTHOR_HOLD_MS } from './batches.js';
+import { returnBatch, batchAttempts, settleBatch, holdFor, finishMatched, AUTHOR_HOLD_MS } from './batches.js';
 import { analyzeInWorkers, bindGlobalsInWorkers } from './analyze.js';
 import { foldedErrors } from '../shared/folded.js';
 import { virtualizedChanges } from '../shared/virtualized.js';
@@ -840,6 +840,7 @@ export class Verifier {
       // or no-address result must not leave an older measurement attached to the updated status.
       if (f.size == null && old?.comparison_version == null && !stale) continue;
       recordFunctionStatus(this.store, f, unit, { commit: head, version, effectiveHash: resolvedEffectiveHash(f, addressOf), hardConflicts });
+      if (f.status === STATUS.EXACT || f.status === STATUS.UNRESOLVED) finishMatched(this.store, id, `${id} matches on main as of ${head.slice(0, 10)}; this attempt is no longer needed`);
       if (stale) {
         this.store.event('baseline_refreshed', null, { id, was: old.status, wasScore: old.score, now: f.status, score: f.score, commit: head });
         this.log.info(`baseline of ${id} was stale (${old.status} ${(old.score * 100).toFixed(1)}%); main builds it as ${f.status} ${(f.score * 100).toFixed(1)}%`);

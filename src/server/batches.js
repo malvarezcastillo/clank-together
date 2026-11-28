@@ -79,6 +79,18 @@ export function retireSentBack(store, taskId, why) {
   );
 }
 
+/**
+ * A function main builds byte-identical (exact or match_unresolved) needs no more work, however
+ * main came to build it so (a merge, a header fix elsewhere, a baseline refresh): its open or
+ * sent-back task is done, and attempts that came back are retired.
+ */
+export function finishMatched(store, symbolId, why) {
+  const finished = store.all(`SELECT id FROM tasks WHERE symbol_id = ? AND state IN ('open', 'needs_cleanup', 'hard')`, symbolId);
+  store.run(`UPDATE tasks SET state = 'done', lease_user = NULL, lease_expires = NULL, updated_at = ? WHERE symbol_id = ? AND state IN ('open', 'needs_cleanup', 'hard')`, now(), symbolId);
+  for (const t of finished) retireSentBack(store, t.id, why);
+  return finished.length;
+}
+
 /** SQL for attempt `alias`: superseded only because its function was later finished by another attempt. */
 export const RETIRED = (alias) => `json_extract(${alias}.result_json, '$.retired') IS NOT NULL`;
 
