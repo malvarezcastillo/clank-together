@@ -1,6 +1,9 @@
 """Bidirectional fast-forward-only sync between GitHub and Forgejo, driven by webhooks.
 
-Any signed push event triggers a full reconcile of branches and tags:
+SYNC_REPOS lists the mirrored repositories, one per line: `<name> <github url> <forgejo url>`.
+Each repo uses the deploy key /secrets/<name>_sync (GitHub deploy keys are single-repo).
+
+Any signed push event for a repo triggers a full reconcile of its branches and tags:
 - a ref missing on one side is created there;
 - a branch behind on one side is fast-forwarded;
 - a diverged branch or a tag pointing at different commits is logged and left alone.
@@ -8,6 +11,7 @@ Nothing is ever force-pushed or deleted.
 """
 import hashlib
 import hmac
+import json
 import os
 import shutil
 import subprocess
@@ -15,9 +19,6 @@ import threading
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 SECRETS = "/secrets"
-WORK = "/work/repo.git"
-GITHUB_URL = os.environ["SYNC_GITHUB_URL"]
-FORGEJO_URL = os.environ["SYNC_FORGEJO_URL"]
 REMOTES = ("github", "forgejo")
 
 
@@ -34,99 +35,111 @@ def log(msg):
     print(msg, flush=True)
 
 
-def git(*args, check=True):
-    r = subprocess.run(["git", "-C", WORK, *args], capture_output=True, text=True)
-    if check and r.returncode:
-        raise RuntimeError(f"git {' '.join(args)}: {r.stderr.strip()}")
-    return r
+class Repo:
+    def __init__(self, name, github_url, forgejo_url):
+        self.name = name
+        self.github_url = github_url
+        self.forgejo_url = forgejo_url
+        self.work = f"/work/{name}.git"
+        self.key = f"/root/.ssh/{name}_sync"
+        # Events arriving during a run coalesce into one follow-up run.
+        self.pending = threading.Event()
 
+    def log(self, msg):
+        log(f"[{self.name}] {msg}")
 
-def setup():
-    # Bind-mounted Windows files are world-readable; ssh refuses such keys.
-    key = "/root/.ssh/id_ed25519"
-    os.makedirs("/root/.ssh", exist_ok=True)
-    shutil.copyfile(os.path.join(SECRETS, "rodecomp_sync"), key)
-    os.chmod(key, 0o600)
+    def git(self, *args, check=True):
+        r = subprocess.run(["git", "-C", self.work, *args], capture_output=True, text=True)
+        if check and r.returncode:
+            raise RuntimeError(f"git {' '.join(args)}: {r.stderr.strip()}")
+        return r
 
-    # Token as a header (scoped to the Forgejo host) survives Forgejo's redirects, unlike URL userinfo.
-    forgejo_host = FORGEJO_URL.split("/", 3)[:3]
+    def setup(self):
+        # Bind-mounted Windows files are world-readable; ssh refuses such keys.
+        shutil.copyfile(os.path.join(SECRETS, f"{self.name}_sync"), self.key)
+        os.chmod(self.key, 0o600)
 
-    if not os.path.isdir(WORK):
-        subprocess.run(["git", "init", "--bare", "-q", WORK], check=True)
-    for name, url in (("github", GITHUB_URL), ("forgejo", FORGEJO_URL)):
-        if git("remote", "get-url", name, check=False).returncode:
-            git("remote", "add", name, url)
-        else:
-            git("remote", "set-url", name, url)
-        # Each remote's branches and tags live in their own namespace so they can be compared.
-        git("config", "--replace-all", f"remote.{name}.fetch", f"+refs/heads/*:refs/sync/{name}/heads/*")
-        git("config", "--add", f"remote.{name}.fetch", f"+refs/tags/*:refs/sync/{name}/tags/*")
-        git("config", f"remote.{name}.tagOpt", "--no-tags")
-    git("config", f"http.{'/'.join(forgejo_host)}/.extraHeader", f"Authorization: token {FORGEJO_TOKEN}")
+        # Token as a header (scoped to the Forgejo host) survives Forgejo's redirects, unlike URL userinfo.
+        forgejo_host = "/".join(self.forgejo_url.split("/", 3)[:3])
 
+        if not os.path.isdir(self.work):
+            subprocess.run(["git", "init", "--bare", "-q", self.work], check=True)
+        for name, url in (("github", self.github_url), ("forgejo", self.forgejo_url)):
+            if self.git("remote", "get-url", name, check=False).returncode:
+                self.git("remote", "add", name, url)
+            else:
+                self.git("remote", "set-url", name, url)
+            # Each remote's branches and tags live in their own namespace so they can be compared.
+            self.git("config", "--replace-all", f"remote.{name}.fetch", f"+refs/heads/*:refs/sync/{name}/heads/*")
+            self.git("config", "--add", f"remote.{name}.fetch", f"+refs/tags/*:refs/sync/{name}/tags/*")
+            self.git("config", f"remote.{name}.tagOpt", "--no-tags")
+        self.git("config", f"http.{forgejo_host}/.extraHeader", f"Authorization: token {FORGEJO_TOKEN}")
+        self.git("config", "core.sshCommand", f"ssh -i {self.key} -o IdentitiesOnly=yes")
 
-def refs(remote, kind):
-    prefix = f"refs/sync/{remote}/{kind}/"
-    out = git("for-each-ref", "--format=%(refname) %(objectname)", prefix).stdout
-    return {line.split()[0][len(prefix):]: line.split()[1] for line in out.splitlines()}
+    def refs(self, remote, kind):
+        prefix = f"refs/sync/{remote}/{kind}/"
+        out = self.git("for-each-ref", "--format=%(refname) %(objectname)", prefix).stdout
+        return {line.split()[0][len(prefix):]: line.split()[1] for line in out.splitlines()}
 
+    def is_ancestor(self, a, b):
+        return self.git("merge-base", "--is-ancestor", a, b, check=False).returncode == 0
 
-def is_ancestor(a, b):
-    return git("merge-base", "--is-ancestor", a, b, check=False).returncode == 0
+    def push(self, remote, sha, ref):
+        self.git("push", "--porcelain", remote, f"{sha}:{ref}")
+        self.log(f"pushed {ref} {sha[:10]} -> {remote}")
 
+    def reconcile(self):
+        for remote in REMOTES:
+            self.git("fetch", "--prune", "-q", remote)
 
-def push(remote, sha, ref):
-    git("push", "--porcelain", remote, f"{sha}:{ref}")
-    log(f"pushed {ref} {sha[:10]} -> {remote}")
+        gh, fj = self.refs("github", "heads"), self.refs("forgejo", "heads")
+        for branch in sorted(gh.keys() | fj.keys()):
+            a, b, ref = gh.get(branch), fj.get(branch), f"refs/heads/{branch}"
+            if a == b:
+                continue
+            if b is None:
+                self.push("forgejo", a, ref)
+            elif a is None:
+                self.push("github", b, ref)
+            elif self.is_ancestor(b, a):
+                self.push("forgejo", a, ref)
+            elif self.is_ancestor(a, b):
+                self.push("github", b, ref)
+            else:
+                self.log(f"DIVERGED {branch}: github={a[:10]} forgejo={b[:10]}, skipped")
 
+        gh, fj = self.refs("github", "tags"), self.refs("forgejo", "tags")
+        for tag in sorted(gh.keys() | fj.keys()):
+            a, b, ref = gh.get(tag), fj.get(tag), f"refs/tags/{tag}"
+            if a == b:
+                continue
+            if b is None:
+                self.push("forgejo", a, ref)
+            elif a is None:
+                self.push("github", b, ref)
+            else:
+                self.log(f"TAG CONFLICT {tag}: github={a[:10]} forgejo={b[:10]}, skipped")
 
-def reconcile():
-    for remote in REMOTES:
-        git("fetch", "--prune", "-q", remote)
-
-    gh, fj = refs("github", "heads"), refs("forgejo", "heads")
-    for branch in sorted(gh.keys() | fj.keys()):
-        a, b, ref = gh.get(branch), fj.get(branch), f"refs/heads/{branch}"
-        if a == b:
-            continue
-        if b is None:
-            push("forgejo", a, ref)
-        elif a is None:
-            push("github", b, ref)
-        elif is_ancestor(b, a):
-            push("forgejo", a, ref)
-        elif is_ancestor(a, b):
-            push("github", b, ref)
-        else:
-            log(f"DIVERGED {branch}: github={a[:10]} forgejo={b[:10]}, skipped")
-
-    gh, fj = refs("github", "tags"), refs("forgejo", "tags")
-    for tag in sorted(gh.keys() | fj.keys()):
-        a, b, ref = gh.get(tag), fj.get(tag), f"refs/tags/{tag}"
-        if a == b:
-            continue
-        if b is None:
-            push("forgejo", a, ref)
-        elif a is None:
-            push("github", b, ref)
-        else:
-            log(f"TAG CONFLICT {tag}: github={a[:10]} forgejo={b[:10]}, skipped")
-
-
-# Events arriving during a run coalesce into one follow-up run.
-_lock = threading.Lock()
-_pending = threading.Event()
-
-
-def worker():
-    while True:
-        _pending.wait()
-        with _lock:
-            _pending.clear()
+    def worker(self):
+        while True:
+            self.pending.wait()
+            self.pending.clear()
             try:
-                reconcile()
+                self.reconcile()
             except Exception as e:  # keep serving; next event retries
-                log(f"sync failed: {e}")
+                self.log(f"sync failed: {e}")
+
+
+def parse_repos(spec):
+    repos = {}
+    for line in spec.splitlines():
+        if line.strip():
+            name, github_url, forgejo_url = line.split()
+            repos[name] = Repo(name, github_url, forgejo_url)
+    return repos
+
+
+REPOS = parse_repos(os.environ["SYNC_REPOS"])
 
 
 def valid_signature(headers, body):
@@ -134,6 +147,14 @@ def valid_signature(headers, body):
     github = headers.get("X-Hub-Signature-256", "").removeprefix("sha256=")
     forgejo = headers.get("X-Forgejo-Signature") or headers.get("X-Gitea-Signature") or ""
     return any(sig and hmac.compare_digest(sig, expected) for sig in (github, forgejo))
+
+
+def payload_repo(body):
+    # GitHub and Forgejo both send repository.name; it matches the SYNC_REPOS name on both sides.
+    try:
+        return json.loads(body)["repository"]["name"]
+    except (ValueError, KeyError, TypeError):
+        return None
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -146,10 +167,12 @@ class Handler(BaseHTTPRequestHandler):
         event = self.headers.get("X-Forgejo-Event") or self.headers.get("X-GitHub-Event") or "?"
         # Forgejo also sends X-GitHub-Event for compatibility, so test its own header first.
         source = "forgejo" if "X-Forgejo-Event" in self.headers else "github"
-        log(f"event {event} from {source}")
-        if event in ("push", "create"):
-            _pending.set()
-        self.send_response(202)
+        name = payload_repo(body)
+        repo = REPOS.get(name)
+        log(f"event {event} from {source} for {name}")
+        if repo and event in ("push", "create"):
+            repo.pending.set()
+        self.send_response(202 if repo else 404)
         self.end_headers()
 
     def log_message(self, *_):
@@ -157,8 +180,10 @@ class Handler(BaseHTTPRequestHandler):
 
 
 if __name__ == "__main__":
-    setup()
-    threading.Thread(target=worker, daemon=True).start()
-    _pending.set()  # reconcile once at startup to catch pushes missed while down
-    log("listening on :9000")
+    os.makedirs("/root/.ssh", exist_ok=True)
+    for repo in REPOS.values():
+        repo.setup()
+        threading.Thread(target=repo.worker, daemon=True).start()
+        repo.pending.set()  # reconcile once at startup to catch pushes missed while down
+    log(f"listening on :9000 for {', '.join(REPOS)}")
     ThreadingHTTPServer(("0.0.0.0", 9000), Handler).serve_forever()

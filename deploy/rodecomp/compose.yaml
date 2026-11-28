@@ -69,8 +69,11 @@ services:
     build: ./sync
     image: rodecomp/sync:local
     environment:
-      SYNC_GITHUB_URL: "git@github.com:rodecomp/rodecomp.git"
-      SYNC_FORGEJO_URL: "http://forgejo:3000/clank/rodecomp.git"
+      # One repo per line: <name> <github url> <forgejo url>; deploy key: secrets/<name>_sync.
+      SYNC_REPOS: |
+        rodecomp git@github.com:rodecomp/rodecomp.git http://forgejo:3000/clank/rodecomp.git
+        clank-together git@github.com:rodecomp/clank-together.git http://forgejo:3000/clank/clank-together.git
+        rodecomp-plugins git@github.com:rodecomp/rodecomp-plugins.git http://forgejo:3000/clank/rodecomp-plugins.git
     volumes:
       - ./secrets:/secrets:ro
       - sync:/work
