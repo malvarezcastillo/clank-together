@@ -38,7 +38,7 @@ export class Merger {
     } catch (e) {
       this.log?.error?.(`linkage prelude sweep: ${e.message}`);
     }
-    this.timer = setInterval(() => { try { this.pump(); } catch (e) { console.error(`merge pump: ${e.message}`); } }, 3000);
+    this.timer = setInterval(() => { this.pump().catch((e) => console.error(`merge pump: ${e.message}`)); }, 3000);
   }
 
   /** Tasks still open although main already builds their function byte-identical (batches.js finishMatched). */
