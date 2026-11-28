@@ -32,6 +32,11 @@ export class Merger {
     this.store.run(`UPDATE batches SET state = 'open' WHERE state = 'merging'`);
     this.store.run(`UPDATE tasks SET state = 'approved' WHERE state = 'merging'`);
     this.started = true;
+    try {
+      if (this.repo) this.skipLinkageInstantiations(this.repo.head());
+    } catch (e) {
+      this.log?.error?.(`linkage prelude sweep: ${e.message}`);
+    }
     this.timer = setInterval(() => { try { this.pump(); } catch (e) { console.error(`merge pump: ${e.message}`); } }, 3000);
   }
 
@@ -543,6 +548,11 @@ export class Merger {
   /** What follows every commit to main: new tasks, the push to the mirror, listeners. */
   afterCommit(commit) {
     this.tasks.generate();
+    try {
+      this.skipLinkageInstantiations(commit);
+    } catch (e) {
+      this.log.error(`linkage prelude sweep at ${commit.slice(0, 10)}: ${e.message}`);
+    }
     this.store.recordMatch(commit);
     if (this.config.pushRemote) {
       try {
@@ -553,6 +563,39 @@ export class Merger {
     }
     this.store.setMeta('repository_project_head', commit);
     this.onMerged?.(commit);
+  }
+
+  /**
+   * A function annotated in a unit's linkage prelude (project.unitPrelude) is a library template
+   * instantiation pinned there only to steer what the compiler emits: it needs no decompilation and
+   * is not counted in progress, like an accepted runtime_library skip claim.
+   */
+  skipLinkageInstantiations(commit) {
+    const dir = this.project?.unitPrelude?.replace(/\/+$/, '');
+    if (!dir) return [];
+    let out;
+    try {
+      out = this.repo.git(['grep', '-h', '-o', '-E', 'FUNCTION:[[:space:]]*fn_[0-9]+', commit, '--', `${dir}/`]);
+    } catch (e) {
+      if (e.status === 1) return [];
+      throw e;
+    }
+    const ids = [...new Set([...out.matchAll(/fn_\d+/g)].map((m) => m[0]))];
+    const skipped = [];
+    this.store.tx(() => {
+      for (const id of ids) {
+        const s = this.store.get('SELECT skip_reason FROM symbols WHERE id = ?', id);
+        if (!s || s.skip_reason) continue;
+        this.store.run(`UPDATE symbols SET skip_reason = 'runtime_library' WHERE id = ?`, id);
+        const tasks = this.store.all(`SELECT id FROM tasks WHERE symbol_id = ? AND state IN ('open', 'needs_cleanup', 'hard', 'done')`, id);
+        this.store.run(`UPDATE tasks SET state = 'skipped', lease_user = NULL, updated_at = ? WHERE symbol_id = ? AND state IN ('open', 'needs_cleanup', 'hard', 'done')`, now(), id);
+        for (const t of tasks) retireSentBack(this.store, t.id, `${id} is a template instantiation in the linkage prelude; it needs no decompilation`);
+        this.store.event('skipped', null, { symbol: id, category: 'runtime_library', linkage: true, commit });
+        skipped.push(id);
+      }
+    });
+    if (skipped.length) this.log?.info?.(`${skipped.length} linkage prelude instantiation(s) need no decompilation: ${skipped.join(', ')}`);
+    return skipped;
   }
 
   /**
@@ -642,7 +685,9 @@ export class Merger {
       const old = this.store.get('SELECT status, file FROM func_status WHERE symbol_id = ?', id);
       if (old && !compiledUnits.has(old.file) && RANK[old.status] > RANK[f.status]) continue;
       recordFunctionStatus(this.store, f, unit, { commit, version: comparisonVersion ?? v.id, effectiveHash: resolvedEffectiveHash(f, addressOf), hardConflicts, confirmed: confirmedIds.has(id) });
-      if (f.demangled) this.store.run('UPDATE symbols SET name = ? WHERE id = ? AND name IS NULL', f.demangled, f.id);
+      // An imported sub_<address> is a placeholder, not a curated symbol name.
+      if (f.demangled) this.store.run(`UPDATE symbols SET name = ? WHERE id = ?
+        AND (name IS NULL OR lower(name) = printf('sub_%x', ?) OR lower(name) = printf('sub_%08x', ?))`, f.demangled, f.id, f.addr, f.addr);
       this.store.run('UPDATE symbols SET unit = ? WHERE id = ? AND unit IS NULL', unit, f.id);
       if (f.status === STATUS.EXACT || f.status === STATUS.UNRESOLVED) {
         const finished = this.store.all(`SELECT id FROM tasks WHERE symbol_id = ? AND state IN ('open', 'needs_cleanup', 'hard')`, f.id);
