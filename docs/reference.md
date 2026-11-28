@@ -361,7 +361,10 @@ cover what that rule cannot see:
   data, decrypted at run time. List each with its evidence in the commit; nothing else is allowed.
   A body recovered by emulating such a VM carries `// VIRTUALIZED: emulated 0x<VM entry>` (the
   date form names a reference build with plain code); both forms send the function to maintainer
-  review after the server proves the stub.
+  review after the server proves the stub. Only a maintainer or admin may add, remove or change a
+  `// VIRTUALIZED:` function (its marker or its body): the target bytes are only the stub, so the
+  score cannot judge the body, and a stub-shaped placeholder outscores the real code. Verification,
+  maintenance batches and the merge itself reject such a change from contributors and reviewers.
 - `vendored`: `{ "path": "sha256" }` for an unchanged copy of an upstream library file. The hash is
   of the file without annotation lines, so only annotations may be added. A matching file keeps its
   upstream comments and strings and skips the unannotated-definition, global-variable and

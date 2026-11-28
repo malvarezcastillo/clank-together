@@ -10,7 +10,7 @@ import { now } from './db.js';
 import { hasRole } from './accounts.js';
 import { lintSubmission } from '../shared/lint.js';
 import { isUnit, addUnitsToCompileCommands, removeUnitsFromCompileCommands, movedUnits, withMovedUnits } from '../shared/project.js';
-import { bestResults, BuildRetryError, deferBuild, clearBuildRetry, boundAddresses } from './verify.js';
+import { bestResults, BuildRetryError, deferBuild, clearBuildRetry, boundAddresses, virtualizedSummary } from './verify.js';
 import { resolvedEffectiveHash, resolvedEffectiveParts, hashEffectiveParts } from '../shared/compare.js';
 import { foldedErrors } from '../shared/folded.js';
 
@@ -112,6 +112,8 @@ export class Maintenance {
     if (!this.repo.isAncestor(batch.base_commit)) return back(`base commit ${batch.base_commit} is not part of main; sync and resubmit`);
     const textErrors = this.verifier.freeTextGate(files, batch.base_commit);
     if (textErrors.length) return back('the submission adds comments or strings that are not allowed', { lintErrors: textErrors });
+    const virtualized = this.verifier.virtualizedGate(files, batch.base_commit, batch.user_id);
+    if (virtualized.length) return back(virtualizedSummary(virtualized), { virtualizedChanges: virtualized });
     const dropped = this.verifier.droppedAnnotations(files, batch.base_commit, [], batch.user_id);
     if (dropped.length) return back(`removes the annotation of ${dropped.join(', ')}: a maintenance batch keeps every function annotated`, { droppedAnnotations: dropped });
     const undefinedNames = this.verifier.undefinedGate(files, batch.base_commit);

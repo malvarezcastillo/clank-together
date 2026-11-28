@@ -24,9 +24,17 @@ import { now, hardReferenceConflicts, recordFunctionStatus } from './db.js';
 import { returnBatch, batchAttempts, settleBatch, holdFor, AUTHOR_HOLD_MS } from './batches.js';
 import { analyzeInWorkers, bindGlobalsInWorkers } from './analyze.js';
 import { foldedErrors } from '../shared/folded.js';
+import { virtualizedChanges } from '../shared/virtualized.js';
+import { hasRole } from './accounts.js';
 
 // A batch whose verification compiles more units than this is big (it changes a widely used header).
 export const BIG_BATCH = 20;
+
+/** The reason a batch that touches VIRTUALIZED functions comes back (virtualizedGate). */
+export function virtualizedSummary(changes) {
+  const list = changes.map((c) => `${c.id} (${c.change})`).join(', ');
+  return `rejected: only a maintainer may change functions marked // VIRTUALIZED: ${list}. The original is a protector stub there, so the score cannot judge the body; leave it as main has it and report a suspected error in your notes`;
+}
 
 export const BUILD_READY = "COALESCE(json_extract(result_json, '$.buildRetry.retryAt'), 0) <= ?";
 
@@ -571,6 +579,19 @@ export class Verifier {
   }
 
   /**
+   * VIRTUALIZED functions the submission adds, removes or changes (marker or body), unless its
+   * author is a maintainer or admin: the original holds only a protector stub there, so the score
+   * cannot judge the body (a stub-shaped placeholder outscores the real code).
+   */
+  virtualizedGate(files, baseCommit, userId) {
+    const user = this.store.get('SELECT role FROM users WHERE id = ?', userId);
+    if (user && hasRole(user, 'maintainer')) return [];
+    const baseFiles = Object.fromEntries(this.repo.showMany(baseCommit, Object.keys(files)));
+    for (const [to, from] of movedFrom(files, (f) => baseFiles[f] == null)) baseFiles[to] = baseFiles[from];
+    return virtualizedChanges(ownFiles(files, this.project.vendored), baseFiles);
+  }
+
+  /**
    * Annotations of functions of the current version that the submission removes although it does
    * not hold them (not in the batch, not leased, not in a claimed region). Removing a duplicate is
    * fine: the function stays annotated elsewhere on main, and so is removing a function accepted as
@@ -1049,6 +1070,8 @@ export class Verifier {
     if (!this.repo.isAncestor(batch.base_commit)) return finishAll('rejected', { summary: `base commit ${batch.base_commit} is not part of main; sync and resubmit` });
     const textErrors = this.freeTextGate(submitted, batch.base_commit);
     if (textErrors.length) return finishAll('rejected', { summary: 'rejected: the submission adds comments or strings that are not allowed (see lintErrors)', lintErrors: textErrors });
+    const virtualized = this.virtualizedGate(submitted, batch.base_commit, batch.user_id);
+    if (virtualized.length) return finishAll('rejected', { summary: virtualizedSummary(virtualized), virtualizedChanges: virtualized });
     const dropped = this.droppedAnnotations(submitted, batch.base_commit, attempts, batch.user_id);
     if (dropped.length) {
       return finishAll('needs_cleanup', {

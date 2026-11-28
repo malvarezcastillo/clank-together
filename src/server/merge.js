@@ -8,7 +8,7 @@ import { reconcile } from '../shared/reconcile.js';
 import { returnBatch, batchAttempts, settleBatch, retireSentBack, LIVE_STATES, holdFor } from './batches.js';
 import { withoutFunctions, functionRegions } from './split.js';
 import { addUnitsToCompileCommands, isUnit } from '../shared/project.js';
-import { RANK, bestResults, BIG_BATCH, BUILD_READY, BuildRetryError, deferBuild, clearBuildRetry, boundAddresses } from './verify.js';
+import { RANK, bestResults, BIG_BATCH, BUILD_READY, BuildRetryError, deferBuild, clearBuildRetry, boundAddresses, virtualizedSummary } from './verify.js';
 
 // Small merges may compile together. Broad-header merges drain both lanes before starting,
 // and maintenance commits share the same exclusion boundary.
@@ -388,6 +388,8 @@ export class Merger {
     const startHead = this.repo.head();
     const merged = this.repo.mergeOntoHead(batch.base_commit, files);
     if (merged.conflicts.length) return bounce('conflicts with newer work on main', { conflicts: merged.conflicts });
+    const virtualized = this.verifier.virtualizedGate(merged.files, startHead, batch.user_id);
+    if (virtualized.length) return bounce(virtualizedSummary(virtualized), { virtualizedChanges: virtualized });
     const globalErrors = this.verifier.globalsGate(merged.files, startHead);
     if (globalErrors.length) return bounce('global variable rules (see globalErrors)', { globalErrors });
 
