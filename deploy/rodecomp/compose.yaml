@@ -59,6 +59,7 @@ services:
       FORGEJO__actions__ENABLED: "false"
       FORGEJO__packages__ENABLED: "false"
       FORGEJO__repository__DISABLED_REPO_UNITS: "repo.pulls,repo.actions,repo.packages,repo.releases,repo.projects"
+      FORGEJO__repository__DISABLE_DOWNLOAD_SOURCE_ARCHIVES: "true"
       FORGEJO__cron_0X2E_archive_cleanup__ENABLED: "true"
       FORGEJO__cron_0X2E_archive_cleanup__RUN_AT_START: "true"
       FORGEJO__cron_0X2E_archive_cleanup__SCHEDULE: "@every 1h"
