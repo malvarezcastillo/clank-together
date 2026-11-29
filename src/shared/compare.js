@@ -63,13 +63,21 @@ export function bindAnnotations({ listing, file, annotations, nameIndex = new Ma
   const ownerOf = (p) => nameIndex.get(p.symbol) ?? null;
 
   // Procs per source file of their definition, and the annotation files they belong to.
-  const procsByFile = new Map();
-  for (const proc of listing.procs) {
+  const located = (proc) => {
     const loc = locations.get(proc.symbol);
-    const p = loc ? { ...proc, sourceFile: normalizePath(loc.file), firstLine: loc.line } : proc;
-    if (!p.sourceFile || p.firstLine === null) continue;
+    return loc ? { ...proc, sourceFile: normalizePath(loc.file), firstLine: loc.line } : proc;
+  };
+  const procs = listing.procs.map(located);
+  const procsByFile = new Map();
+  const add = (p) => {
     if (!procsByFile.has(p.sourceFile)) procsByFile.set(p.sourceFile, []);
     procsByFile.get(p.sourceFile).push(p);
+  };
+  for (const p of procs) if (p.sourceFile && p.firstLine !== null) add(p);
+  // After the located procs, so the destructor stays first among procs that share its line.
+  for (const p of procs) if (!p.sourceFile || p.firstLine === null) {
+    const at = deletingDestructorAt(p, procs);
+    if (at) add(at);
   }
   const annsByFile = new Map();
   for (const a of annotations) {
@@ -239,6 +247,15 @@ function procText(proc) {
  */
 export function isCompilerGenerated(name) {
   return /^\?\?_[GEH]|^__|^\$|^_\$E/.test(name);
+}
+
+// VC9 emits no line table for a deleting destructor; v142 gives it the line of the destructor it
+// wraps. Without one, the deleting destructor stands where its class's destructor is defined.
+function deletingDestructorAt(proc, procs) {
+  const owner = /^\?\?_[GE]/.test(proc.symbol) && proc.demangled?.match(/^(.*)::`(?:scalar|vector) deleting destructor'$/)?.[1];
+  if (!owner) return null;
+  const dtor = procs.find((p) => p.symbol.startsWith('??1') && p.demangled?.startsWith(`${owner}::~`) && p.sourceFile && p.firstLine !== null);
+  return dtor ? { ...proc, sourceFile: dtor.sourceFile, firstLine: dtor.firstLine } : null;
 }
 
 // MSVC's scalar deleting destructor: tests bit 0 of its flags argument ([ebp+8] or [esp+4/8]),

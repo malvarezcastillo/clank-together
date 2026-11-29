@@ -503,6 +503,31 @@ test('a function inlining code of the annotated file does not take its annotatio
   assert.equal(byAnn.size, 0);
 });
 
+test('a deleting destructor with no line table binds where its class destructor is defined', () => {
+  // VC9 lists the scalar deleting destructor without source lines; its body inlines the destructor.
+  const listing = parseListing(
+    [
+      '; File z:\\job\\src\\gghash.cpp',
+      '??1CGGHash@@UAE@XZ PROC\t\t\t\t\t; CGGHash::~CGGHash, COMDAT',
+      '; 4    : {',
+      '  00000\tc3\t\t ret\t 0',
+      '??1CGGHash@@UAE@XZ ENDP\t\t\t\t\t; CGGHash::~CGGHash',
+      '??_GCGGHash@@UAEPAXI@Z PROC\t\t\t\t; CGGHash::`scalar deleting destructor\', COMDAT',
+      '  00000\tc2 04 00\t ret\t 4',
+      '??_GCGGHash@@UAEPAXI@Z ENDP\t\t\t\t; CGGHash::`scalar deleting destructor\'',
+      'END',
+    ].join('\r\n'),
+  );
+  const { annotations } = parseAnnotations(['// FUNCTION: fn_00118', 'CGGHash::~CGGHash()', '{', '}', ''].join('\n'), 'src/gghash.cpp');
+  const locations = new Map([['??1CGGHash@@UAE@XZ', { file: 'z:\\job\\src\\gghash.cpp', line: 2 }]]);
+  const bind = (decorated, size = 3) =>
+    bindAnnotations({ listing, file: 'src/gghash.cpp', annotations, locations, symbols: new Map([['fn_00118', { id: 'fn_00118', addr: 0x401ac0, size, decorated }]]), sizes: new Map([['??1CGGHash@@UAE@XZ', 1], ['??_GCGGHash@@UAEPAXI@Z', 3]]) });
+  assert.deepEqual([...bind('??_GCGGHash@@UAEPAXI@Z').byAnn.values()], ['??_GCGGHash@@UAEPAXI@Z']);
+  assert.deepEqual([...bind(null).byAnn.values()], ['??_GCGGHash@@UAEPAXI@Z'], 'by the original size');
+  assert.deepEqual([...bind('??1CGGHash@@UAE@XZ').byAnn.values()], ['??1CGGHash@@UAE@XZ'], 'the destructor keeps its own ID');
+  assert.deepEqual([...bind(null, 99).byAnn.values()], ['??1CGGHash@@UAE@XZ'], 'with nothing else to go by, the definition comes first');
+});
+
 test('COFF reader takes each function\'s definition line from its CodeView line table', () => {
   const debug = buildDebugS([
     { symbolIndex: 1, file: 'z:\\job\\src\\player.cpp', lines: [[0, 4], [3, 6], [8, 7]] },
