@@ -687,6 +687,11 @@ const FEED = {
   game_win: (e) => ['🎰', `${e.user} won ${fmt(e.payout)} credits at ${e.game}!`],
   user_approved: () => ['👋', 'a new crew member joined'],
   no_decompile_claim: (e) => ['🧹', `${e.user} marked ${e.functions} function${e.functions === 1 ? '' : 's'} as needing no source`],
+  maintenance_submit: (e) => ['🔧', `${e.user} submitted maintenance batch #${e.batch} (${e.files} file${e.files === 1 ? '' : 's'})`],
+  maintenance_done: (e) =>
+    e.state === 'merged'
+      ? ['🔩', `maintenance batch #${e.batch} by ${e.user} landed on main (${e.commit})`]
+      : ['↩️', `maintenance batch #${e.batch} by ${e.user} went back`],
 };
 const shortPath = (p) => (p ? p.split('/').slice(-2).join('/') : '?');
 

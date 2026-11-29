@@ -830,7 +830,7 @@ export function createApp(ctx) {
 
   // --- the main page: a live feed of what happens, and a map of every function
 
-  const FEED_TYPES = ['submit', 'merged', 'auto_accepted', 'region_claim', 'game_win', 'user_approved', 'no_decompile_claim', 'skip_accepted'];
+  const FEED_TYPES = ['submit', 'merged', 'auto_accepted', 'region_claim', 'game_win', 'user_approved', 'no_decompile_claim', 'skip_accepted', 'maintenance_submit', 'maintenance_done'];
   router.on('GET', '/api/feed', ({ query }) => {
     const after = Number(query.get('after') ?? 0) || 0;
     // The first view is cached; later polls ask for what came after (a primary key range).
@@ -850,6 +850,8 @@ export function createApp(ctx) {
         if (type === 'region_claim') return { key: d.key, kind: d.kind, functions: d.leased, shared: d.shared };
         if (type === 'game_win') return { game: d.game, bet: d.bet, payout: d.payout };
         if (type === 'no_decompile_claim') return { functions: d.functions };
+        if (type === 'maintenance_submit') return { batch: d.batch, files: d.files };
+        if (type === 'maintenance_done') return { batch: d.batch, state: d.state, commit: String(d.commit ?? '').slice(0, 10) };
         if (type === 'auto_accepted') return {};
         return {};
       };

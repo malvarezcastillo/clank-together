@@ -79,6 +79,7 @@ export class Maintenance {
         return outcome;
       }
       this.store.run(`UPDATE batches SET state = ?, finished_at = ?, result_json = ?, merged_commit = ? WHERE id = ? AND state = 'verifying'`, outcome.state, now(), JSON.stringify(outcome.result), outcome.commit ?? null, batch.id);
+      this.store.event('maintenance_done', batch.user_id, { batch: batch.id, state: outcome.state, commit: outcome.commit ?? null, reason: outcome.result?.returned ?? null });
       return outcome;
     } catch (e) {
       if (e instanceof BuildRetryError) {
