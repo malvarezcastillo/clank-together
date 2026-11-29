@@ -698,7 +698,9 @@ export class Merger {
       const old = this.store.get('SELECT status, file FROM func_status WHERE symbol_id = ?', id);
       if (old && !compiledUnits.has(old.file) && RANK[old.status] > RANK[f.status]) continue;
       recordFunctionStatus(this.store, f, unit, { commit, version: comparisonVersion ?? v.id, effectiveHash: resolvedEffectiveHash(f, addressOf), hardConflicts, confirmed: confirmedIds.has(id) });
-      if (f.demangled) this.store.run('UPDATE symbols SET name = ? WHERE id = ? AND name IS NULL', f.demangled, f.id);
+      // An imported sub_<address> is a placeholder, not a curated symbol name.
+      if (f.demangled) this.store.run(`UPDATE symbols SET name = ? WHERE id = ?
+        AND (name IS NULL OR lower(name) = printf('sub_%x', ?) OR lower(name) = printf('sub_%08x', ?))`, f.demangled, f.id, f.addr, f.addr);
       this.store.run('UPDATE symbols SET unit = ? WHERE id = ? AND unit IS NULL', unit, f.id);
       if (f.status === STATUS.EXACT || f.status === STATUS.UNRESOLVED) finishMatched(this.store, f.id, `${f.id} matches on main as of ${commit.slice(0, 10)}; this attempt is no longer needed`);
     }

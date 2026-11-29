@@ -108,6 +108,21 @@ class Reads {
 // What compare.js reads of a symbol.
 const symbolInput = (s) => (s ? [s.addr ?? null, s.size ?? null, s.decorated ?? null] : null);
 
+const sizeIndexes = new WeakMap();
+function functionSize(symbols, addr) {
+  let sizes = sizeIndexes.get(symbols);
+  if (!sizes) {
+    sizes = new Map();
+    for (const s of symbols.values()) {
+      if (s.kind !== 'function' || s.addr == null || s.interior_owner_id != null) continue;
+      const size = s.size ?? null;
+      sizes.set(s.addr, sizes.has(s.addr) && sizes.get(s.addr) !== size ? null : size);
+    }
+    sizeIndexes.set(symbols, sizes);
+  }
+  return sizes.get(addr) ?? null;
+}
+
 /**
  * Whether a unit's comparison would read the same from `symbols` (ID -> symbol) and `nameIndex`
  * (decorated name -> ID) as it did: every other symbol and name may change without changing its
@@ -117,7 +132,8 @@ export function inputsCurrent(unit, symbols, nameIndex) {
   const inputs = unit?.inputs;
   if (!inputs) return false;
   return inputs.names.every(([name, id]) => (nameIndex.get(name) ?? null) === id)
-    && inputs.symbols.every(([id, was]) => JSON.stringify(symbolInput(symbols.get(id))) === JSON.stringify(was));
+    && inputs.symbols.every(([id, was]) => JSON.stringify(symbolInput(symbols.get(id))) === JSON.stringify(was))
+    && (inputs.sizes ?? []).every(([addr, was]) => functionSize(symbols, addr) === was);
 }
 
 /** Lints and compares the compiler output of each unit against the original. */
@@ -130,17 +146,20 @@ export function analyzeCompiled({ compiled, annotations, roots, symbols, nameInd
     const unit = { file: c.file, compiled: c.ok, timedOut: c.timedOut ?? false, ...(c.cached && { cached: true }), log: trimLog(c.log), includes: c.includes ?? [], lintErrors: [], functions: [], inferred: [], bindings: {}, unannotated: [], errors: [] };
     const names = new Reads(nameIndex);
     const read = new Reads(symbols);
+    const sizes = new Map();
+    const sizeAt = addr => { const size = functionSize(symbols, addr); sizes.set(addr, size); return size; };
     if (c.pre) unit.lintErrors = lintPreprocessed(fs.readFileSync(c.pre, 'latin1'), isProjectFile);
     if (c.ok) {
       try {
         const obj = new CoffObject(fs.readFileSync(c.obj));
         const listing = parseListing(c.cod ? fs.readFileSync(c.cod, 'latin1') : '');
-        Object.assign(unit, compareObject({ obj, listing, file: c.file, annotations, symbols: read, nameIndex: names, pe }));
+        Object.assign(unit, compareObject({ obj, listing, file: c.file, annotations, symbols: read, nameIndex: names, pe, sizeAt }));
       } catch (e) {
         unit.errors.push({ file: c.file, message: `could not analyze compiler output: ${e.message}` });
       }
     }
     unit.inputs = { names: [...names.seen].map(([name, id]) => [name, id ?? null]), symbols: [...read.seen].map(([id, s]) => [id, symbolInput(s)]) };
+    if (sizes.size) unit.inputs.sizes = [...sizes];
     results.push(unit);
   }
   return results;

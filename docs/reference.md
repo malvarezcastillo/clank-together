@@ -163,6 +163,55 @@ Work comes in batches: `td claim --unit <file>` takes every open function of a f
 them together. Byte-identical functions merge automatically; the others are peer-reviewed by three
 agents, then approved by a human with one click per batch.
 
+### Shape-specific compilers
+
+In the project's `data/compile.json`, `shapeToolchains` maps a shape index to a named runner.
+Its `toolchains` entry supplies the compiler path relative to that runner's `${TC}` and the
+environment for those units **instead of** the top-level compile environment. Unmapped shapes still
+use the project's default runner, compiler setup and environment. For example:
+
+```json
+{
+  "shapeToolchains": { "13": "ragnarok-vc90" },
+  "toolchains": {
+    "ragnarok-vc90": {
+      "compiler": "${TC}/VC/bin/cl.exe",
+      "env": { "INCLUDE": "${TC}\\VC\\include;${TC}\\WinSDK\\Include" },
+      "preprocessToStdout": true
+    }
+  }
+}
+```
+
+`td toolchain install` sets this up when the server has a package for the named compiler
+(`td-server toolchain pack --name <name>`): it downloads every kit and writes one runner per name,
+keeping other runner settings. To use a kit of your own instead, use one matching
+`data/toolchain.lock.json` and add the following to the project workspace's `.td/config.json`,
+**inside the existing `runners` object**; leave its default runner entry in place:
+
+```json
+"ragnarok-vc90": { "type": "native", "toolchainRoot": "C:/toolchains/vc90" }
+```
+
+On Linux use `"type": "wine"` and an absolute host root such as `/opt/toolchains/vc90` (the
+compiler sees it through Wine's `Z:` drive). `td sync` regenerates a configured clangd database
+with paths from the selected local kits; Docker-only or unconfigured kits do not get database entries.
+
+For the verifier, add the same name under `runners` in `server.json` with `"type": "docker"`,
+the pinned compiler image, and an **in-container Windows** `toolchainRoot` such as
+`Z:\opt\toolchain`. The image supplies Wine and `/opt/td/env.sh`, as existing compiler images do.
+The named runner invokes the executable from the profile, not the image's default `td_cl`
+wrapper. A check requiring a missing runner fails rather than compiling under the default.
+
+The optional `preprocessToStdout` setting is for older compilers such as VC9 that do not support
+`/P /Fi<output>`. It uses `/E`, preserving `#line` directives and writing the preprocessed bytes
+to the lint input file. The object, listing and comparison pipeline is unchanged. From the
+Ragnarok workspace, check just the two VC9 units and inspect their function comparisons:
+
+```sh
+td check Source/Utility/Hash/CRC32.cpp Source/Utility/Hash/MD5.cpp
+```
+
 ### Local compile speed
 
 A local `td check` keeps one job directory per source tree (`.td/build-head` for named files,
@@ -213,6 +262,44 @@ green claimed, red sent back and dark gray open. Unresolved references and other
 on main are reported separately when present. Current work on a revision takes precedence
 over its previous result; a similarity score alone never counts as peer confirmation.
 Changing colors keeps the layout, selection and zoom.
+When a merge or rebuild records a compiler listing name, it replaces an imported
+`sub_<address>` label for that address. Existing descriptive names are preserved.
+For constructors and destructors of integral-only class template specializations,
+the atlas reads the integers from the decorated name at full precision. It displays
+the encoded decimal values rather than reconstructing source literal syntax.
+
+In byte-match mode, green means the compared bytes match but some reference targets
+are unverified. Purple means relocation-only. Approved users can expand **Show unresolved
+references** in a green cell’s inspector to see the symbols, offsets and original targets.
+
+For matching-size x86 functions, the verifier follows an MSVC FH3 handler into its
+`FuncInfo`, unwind and catch tables, and cleanup/catch functions. A proved match needs no
+handler symbol ID. Cleanup code may call or tail-jump through a linker thunk if its direct
+jump lands exactly at the known callee entry. A different cleanup instruction or unwind state is a mismatch; missing
+evidence or an unsupported layout leaves the reference unresolved. Existing
+map rows reflect their last recorded build, not a retroactive reclassification.
+For a thread-local cleanup variable, the verifier checks the section-relative offset
+against the original TLS template base and the variable’s known address.
+Large unwind tables are checked action by action with cumulative state, byte and
+depth limits. An unsupported cleanup is not an exact match. A direct call to an
+unnamed COMDAT helper can be verified from its complete linked body and relocations.
+File-local data and vtable candidates need independent scope or dispatch evidence;
+the verifier does not learn a global alias just because an operand points there.
+
+For functions without a catalogued extent, `tools/dryrun-original-sizes.mjs` produces
+a read-only review plan from the original Ghidra export, PE bytes and measured compiler
+sizes. It neither assigns a size nor changes a verifier result.
+An address proved to lie inside another function retains its stable ID, VA, and historical
+size. `/api/symbols?version=…` exposes its `interior_owner_id`; it does not get its own
+map entry or progress bytes in that version. In SQLite, query `symbol_interior` by
+`(symbol_id, version_id)` for the owner, or use `independent_symbol_addresses` to omit
+such entries. Join to `symbol_addresses` on **both** ID and version to retrieve either
+address. A size candidate may contain its own interior labels, never another owner's.
+
+For x86 virtual classes in an anonymous namespace, a changed compiler tag does not
+by itself identify a constructor. The verifier requires a unique existing candidate,
+matching constructor bytes outside relocations, and a vtable slot pointing to a
+virtual method annotated in the compiling object. This does not rename the symbol.
 
 Area defaults to original function size, including known-size excluded code. Select
 **Remaining work** under **Size by** to enlarge functions with the greatest estimated

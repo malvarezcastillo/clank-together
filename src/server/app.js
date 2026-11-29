@@ -46,6 +46,20 @@ const WEB_DIR = process.env.TD_WEB_DIR ?? path.join(path.dirname(fileURLToPath(i
 // Qualified C++ name from an MSVC decorated name (`?Slot35@UIItemStoreSubWnd@@UAEXH@Z` →
 // `UIItemStoreSubWnd::Slot35`); constructors and destructors too. Null for anything else.
 export function qualifiedName(decorated) {
+  // Some x86 MSVC listing comments truncate integer template arguments to 32 bits.
+  // Decode integral-only class specializations from the COFF name rather than the comment.
+  const tpl = /^\?\?([01])\?\$([A-Za-z_$][\w$]*)@((?:\$0\??(?:\d|[A-P]+@))+)((?:@[A-Za-z_$][\w$]*)*)@@/.exec(decorated ?? '');
+  if (tpl) {
+    const args = [];
+    for (const [, sign, digits] of tpl[3].matchAll(/\$0(\??)(\d|[A-P]+@)/g)) {
+      // A single digit encodes 1..10; otherwise A..P encode hexadecimal nibbles.
+      const magnitude = digits.length === 1 ? BigInt(Number(digits) + 1)
+        : BigInt('0x' + digits.slice(0, -1).replace(/[A-P]/g, c => (c.charCodeAt(0) - 65).toString(16)));
+      args.push(String(sign ? -magnitude : magnitude));
+    }
+    const scopes = tpl[4].split('@').filter(Boolean).reverse();
+    return [...scopes, `${tpl[2]}<${args.join(', ')}>`, `${tpl[1] === '1' ? '~' : ''}${tpl[2]}`].join('::');
+  }
   const m = /^\?(\?[01])?([A-Za-z_$][\w$]*(?:@[A-Za-z_$][\w$]*)*)@@/.exec(decorated ?? '');
   if (!m) return null;
   const parts = m[2].split('@');
@@ -243,8 +257,8 @@ export function createApp(ctx) {
     if (!v) throw new HttpError(404, 'unknown version');
     // A correction revision invalidates cached snapshots in every web process and version.
     const { body, etag } = cached(`symbols:${v.id}`, 60_000, () => {
-      const rows = [...store.symbolMap(v.id).values()].map((s) => [s.id, s.kind, s.addr, s.size, s.name, s.decorated, s.library ? 1 : 0, s.unit]);
-      const json = JSON.stringify({ version: v.id, columns: ['id', 'kind', 'addr', 'size', 'name', 'decorated', 'library', 'unit'], symbols: rows });
+      const rows = [...store.symbolMap(v.id).values()].map((s) => [s.id, s.kind, s.addr, s.size, s.name, s.decorated, s.library ? 1 : 0, s.unit, s.interior_owner_id]);
+      const json = JSON.stringify({ version: v.id, columns: ['id', 'kind', 'addr', 'size', 'name', 'decorated', 'library', 'unit', 'interior_owner_id'], symbols: rows });
       return { body: json, etag: `"${crypto.createHash('sha1').update(json).digest('hex')}"` };
     }, store.getMeta('symbolCorrectionsRevision'));
     const headers = { etag, 'cache-control': 'no-cache', 'x-content-type-options': 'nosniff' };
@@ -314,11 +328,11 @@ export function createApp(ctx) {
   router.on('GET', '/api/progress', () => progressData());
   const progressData = () => cached('progress', 20_000, () => {
     // Functions accepted as needing no decompilation (thunks, runtime library, ...) do not count.
-    const total = store.get(`SELECT COUNT(*) AS n, COALESCE(SUM(a.size), 0) AS bytes FROM symbols s JOIN symbol_addresses a ON a.symbol_id = s.id JOIN versions v ON v.id = a.version_id AND v.is_current = 1 WHERE s.kind = 'function' AND s.library = 0 AND s.skip_reason IS NULL`);
-    const byStatus = store.all(`SELECT fs.status, COUNT(*) AS n, COALESCE(SUM(a.size), 0) AS bytes FROM func_status fs JOIN symbols s ON s.id = fs.symbol_id JOIN symbol_addresses a ON a.symbol_id = fs.symbol_id JOIN versions v ON v.id = a.version_id AND v.is_current = 1 WHERE s.kind = 'function' AND s.library = 0 AND s.skip_reason IS NULL GROUP BY fs.status`);
+    const total = store.get(`SELECT COUNT(*) AS n, COALESCE(SUM(a.size), 0) AS bytes FROM symbols s JOIN independent_symbol_addresses a ON a.symbol_id = s.id JOIN versions v ON v.id = a.version_id AND v.is_current = 1 WHERE s.kind = 'function' AND s.library = 0 AND s.skip_reason IS NULL`);
+    const byStatus = store.all(`SELECT fs.status, COUNT(*) AS n, COALESCE(SUM(a.size), 0) AS bytes FROM func_status fs JOIN symbols s ON s.id = fs.symbol_id JOIN independent_symbol_addresses a ON a.symbol_id = fs.symbol_id JOIN versions v ON v.id = a.version_id AND v.is_current = 1 WHERE s.kind = 'function' AND s.library = 0 AND s.skip_reason IS NULL GROUP BY fs.status`);
     const byTaskState = store.all('SELECT state, COUNT(*) AS n FROM tasks GROUP BY state');
     const contributors = store.all(`SELECT u.name, COUNT(*) AS merged FROM attempts a JOIN users u ON u.id = a.user_id WHERE a.state = 'merged' GROUP BY u.id ORDER BY merged DESC LIMIT 20`);
-    const confirmed = store.get(`SELECT COUNT(*) AS n, COALESCE(SUM(a.size), 0) AS bytes FROM func_status fs JOIN symbols s ON s.id = fs.symbol_id JOIN symbol_addresses a ON a.symbol_id = fs.symbol_id JOIN versions v ON v.id = a.version_id AND v.is_current = 1 WHERE s.kind = 'function' AND s.library = 0 AND s.skip_reason IS NULL AND fs.confirmed = 1 AND fs.status NOT IN ('exact', 'match_unresolved')`);
+    const confirmed = store.get(`SELECT COUNT(*) AS n, COALESCE(SUM(a.size), 0) AS bytes FROM func_status fs JOIN symbols s ON s.id = fs.symbol_id JOIN independent_symbol_addresses a ON a.symbol_id = fs.symbol_id JOIN versions v ON v.id = a.version_id AND v.is_current = 1 WHERE s.kind = 'function' AND s.library = 0 AND s.skip_reason IS NULL AND fs.confirmed = 1 AND fs.status NOT IN ('exact', 'match_unresolved')`);
     const peerQueue = store.get("SELECT COUNT(*) AS n FROM attempts WHERE state = 'peer_review'").n;
     // Functions merged into main per hour: the last hour, and the average over the last day.
     const mergedSince = (ms) => store.get(`SELECT COALESCE(SUM(json_extract(data, '$.functions')), 0) AS n FROM events WHERE type = 'merged' AND at > ?`, Date.now() - ms).n;
@@ -328,7 +342,7 @@ export function createApp(ctx) {
         // The merged batches first, so the attempts are found by batch (an index), not by scanning.
         `WITH b AS MATERIALIZED (SELECT DISTINCT json_extract(data, '$.batch') AS id FROM events WHERE type = 'merged' AND at > ?)
          SELECT COALESCE(SUM(sa.size), 0) AS n FROM b JOIN attempts at ON at.batch_id = b.id AND at.state = 'merged'
-           JOIN tasks t ON t.id = at.task_id JOIN symbol_addresses sa ON sa.symbol_id = t.symbol_id JOIN versions v ON v.id = sa.version_id AND v.is_current = 1`,
+           JOIN tasks t ON t.id = at.task_id JOIN independent_symbol_addresses sa ON sa.symbol_id = t.symbol_id JOIN versions v ON v.id = sa.version_id AND v.is_current = 1`,
         Date.now() - ms,
       ).n;
     const merges = { lastHour: mergedSince(3600_000), perHourDay: mergedSince(24 * 3600_000) / 24, bytesLastHour: bytesSince(3600_000), bytesPerHourDay: bytesSince(24 * 3600_000) / 24 };
@@ -857,7 +871,7 @@ export function createApp(ctx) {
                 t.state = 'done' AND EXISTS (
                   SELECT 1 FROM attempts x WHERE x.task_id = t.id AND x.state IN (${live})
                 ) AS revision_queued
-           FROM symbol_addresses a JOIN symbols s ON s.id = a.symbol_id
+           FROM independent_symbol_addresses a JOIN symbols s ON s.id = a.symbol_id
            LEFT JOIN tasks t ON t.symbol_id = s.id LEFT JOIN func_status fs ON fs.symbol_id = s.id
           WHERE a.version_id = ? AND s.kind = 'function' ORDER BY a.addr`,
         ...LIVE_STATES, version,

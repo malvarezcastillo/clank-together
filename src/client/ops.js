@@ -9,9 +9,9 @@ import { Workspace, sha256File } from './workspace.js';
 import { checkUnits, summarizeCheck } from '../shared/check.js';
 import { reconcile } from '../shared/reconcile.js';
 import { lintSubmission, matchesAny } from '../shared/lint.js';
-import { isUnit, loadToolchainLock, scanAnnotations } from '../shared/project.js';
+import { isUnit, loadToolchainLock, scanAnnotations, unitSettings } from '../shared/project.js';
 import { hex } from '../shared/annotations.js';
-import { run, unitPrelude } from '../shared/build.js';
+import { fillPlaceholders, resolveCompileRunner, run, unitPrelude } from '../shared/build.js';
 import { rememberServer } from './update.js';
 import { extractTarGz } from '../shared/tar.js';
 import { functionRegions } from '../server/split.js';
@@ -154,24 +154,41 @@ export async function refreshSymbols(ws, version) {
  */
 export function writeEditorCompileDb(ws) {
   const clangd = path.join(ws.dir, '.clangd');
-  const compile = ws.project.compile;
-  const runner = ws.config.runners?.[ws.project.toolchain];
-  if (!compile?.units || !runner?.toolchainRoot || !fs.existsSync(clangd)) return null;
+  const project = ws.project;
+  const { compile } = project;
+  const runners = ws.config.runners;
+  if (!compile?.units || !fs.existsSync(clangd)) return null;
   const dbDir = /^\s*CompilationDatabase:\s*(\S+)\s*$/m.exec(fs.readFileSync(clangd, 'utf8'))?.[1];
   if (!dbDir) return null;
-  const toolchain = (runner.type === 'wine' ? runner.toolchainRoot.replace(/^Z:/i, '') : runner.toolchainRoot).replace(/\\/g, '/');
   const source = path.resolve(ws.dir).replace(/\\/g, '/');
-  const expand = (s) => s.replaceAll('${TC}', toolchain).replaceAll('${SRC}', source);
-  const compiler = expand(compile.compiler ?? runner.clPath);
-  const includes = (compile.env?.INCLUDE ?? '').split(';').filter(Boolean).map((p) => `/imsvc${expand(p)}`);
-  const entries = Object.entries(compile.units).map(([unit, shape]) => {
+  const kits = new Map();
+  const entries = [];
+  for (const unit of Object.keys(compile.units)) {
+    const settings = unitSettings(project, unit);
+    const { toolchain, cflags, compiler, env } = settings;
+    if (!kits.has(toolchain)) {
+      const configured = Object.hasOwn(runners ?? {}, toolchain) && runners[toolchain];
+      let kit = null;
+      if (configured?.toolchainRoot && (configured.type === 'native' || configured.type === 'wine')) {
+        kit = compiler ? resolveCompileRunner(runners, settings, unit) : configured;
+      }
+      kits.set(toolchain, kit);
+    }
+    const kit = kits.get(toolchain);
+    if (!kit) continue; // clangd needs local headers; never describe a missing kit using the default
+    const tc = (kit.type === 'wine' ? kit.toolchainRoot.replace(/^Z:/i, '') : kit.toolchainRoot).replace(/\\/g, '/');
+    const expand = (s) => fillPlaceholders(s, { tc, src: source });
+    const clPath = (compiler ? kit.clPath : expand(compile.compiler ?? kit.clPath)).replace(/\\/g, '/');
+    const include = env.INCLUDE ?? (compiler ? kit.env?.INCLUDE : '') ?? '';
+    const includes = include.split(';').filter(Boolean).map((p) => `/imsvc${expand(p).replace(/\\/g, '/')}`);
+    const flags = cflags.filter((f) => !/^[/-]execution-charset:\./i.test(f)).map(expand);
     const file = `${source}/${unit}`;
-    const flags = compile.shapes[shape].filter((f) => !/^[/-]execution-charset:\./i.test(f)).map(expand);
-    const prelude = unitPrelude(ws.project, unit, (rel) => fs.existsSync(path.join(ws.dir, rel)));
+    const prelude = unitPrelude(project, unit, (rel) => fs.existsSync(path.join(ws.dir, rel)));
     const forced = prelude ? [`/FI${source}/${prelude}`] : [];
-    return { directory: source, file, arguments: [compiler, ...flags, ...includes, ...forced, file] };
-  });
+    entries.push({ directory: source, file, arguments: [clPath, ...flags, ...includes, ...forced, file] });
+  }
   const out = path.join(ws.dir, dbDir, 'compile_commands.json');
+  if (!entries.length && !fs.existsSync(out)) return null;
   fs.mkdirSync(path.dirname(out), { recursive: true });
   fs.writeFileSync(out, JSON.stringify(entries, null, 1));
   return out;
@@ -243,8 +260,8 @@ export async function check(ws, files, { wait = true, includers = false } = {}) 
   const project = ws.project;
   const explicit = !!files?.length;
   const targets = explicit ? files.map((f) => f.replace(/\\/g, '/')) : ws.changedFiles();
-  const runner = ws.config.runners?.[project.toolchain];
-  if (!runner || runner.type === 'remote') {
+  const runners = ws.config.runners;
+  if (!Object.values(runners ?? {}).some((r) => r && r.type !== 'remote')) {
     if (ws.config.remoteChecks) return remoteCheck(ws, targets, { wait, explicit });
     throw new Error('no local compiler set up: run "td toolchain install" once (it downloads the compiler from the server, for approved accounts), then check again. The server only compiles submissions.');
   }
@@ -276,7 +293,7 @@ export async function check(ws, files, { wait = true, includers = false } = {}) 
     symbols: ws.symbols,
     nameIndex: ws.nameIndex,
     pe: ws.pe,
-    runners: ws.config.runners,
+    runners,
   });
   const rec = reconcile(result, ws.symbols, ws.pe);
   return summarizeCheck(result, rec, new Set(targets));

@@ -1461,9 +1461,11 @@ test('batches: one compile, auto-approval, peer review, one function sent back, 
   // Carry-over: an unchanged, peer-confirmed function keeps its verdicts in a resubmission.
   const taskB = ctx.store.get('SELECT task_id FROM attempts WHERE id = ?', r2[b].attemptId).task_id;
   const next = { task_id: taskB, id: Number(ctx.store.run(`INSERT INTO attempts (task_id, user_id, base_commit, files_json, state, created_at) VALUES (?, ?, ?, '{}', 'verifying', ?)`, taskB, ctx.accounts.byName('bauthor').id, ctx.repo.head(), now()).lastInsertRowid) };
-  ctx.store.run('UPDATE attempts SET result_json = ? WHERE id = ?', JSON.stringify({ feedback: { target: { codeHash: 'hash-b-2' } } }), r2[b].attemptId);
-  assert.equal(ctx.verifier.carryOver(next, { codeHash: 'hash-b-2' }), true);
-  assert.equal(ctx.verifier.carryOver(next, { codeHash: 'hash-b-3' }), false);
+  const reviewed = { codeHash: 'hash-b-2', effectiveHash: 'linked-b-2' };
+  ctx.store.run('UPDATE attempts SET result_json = ? WHERE id = ?', JSON.stringify({ feedback: { target: reviewed } }), r2[b].attemptId);
+  assert.equal(ctx.verifier.carryOver(next, reviewed), true);
+  assert.equal(ctx.verifier.carryOver(next, { ...reviewed, codeHash: 'hash-b-3' }), false);
+  assert.equal(ctx.verifier.carryOver(next, { ...reviewed, effectiveHash: 'linked-b-3' }), false);
 
   // Guard: a submission may not change functions it does not hold.
   const outside = ctx.verifier.changedOutside({ units: [{ functions: [{ id: a, file: 'src/batch.cpp', codeHash: 'hash-a-changed' }] }] }, { 'src/batch.cpp': '' }, new Set([b]));
@@ -1626,12 +1628,13 @@ test('revisions: merged functions of a claimed region are reviewed again; the ta
   const onMain = `// FUNCTION: ${a}\nint ra() { return 1; }\n\n// FUNCTION: ${b}\nint rb() { return 2; }\n`;
   ctx.repo.commitFiles({ [unit]: onMain }, 'seed revision.cpp', 'x <x@y.invalid>');
   ctx.store.run(
-    `INSERT INTO func_status (symbol_id, file, status, score, commit_hash, updated_at, confirmed, code_hash) VALUES (?, ?, 'mismatch', 0.7, 'x', ?, 1, 'a-main'), (?, ?, 'mismatch', 0.6, 'x', ?, 1, 'b-main')`,
+    `INSERT INTO func_status (symbol_id, file, status, score, commit_hash, updated_at, confirmed, code_hash, effective_hash) VALUES (?, ?, 'mismatch', 0.7, 'x', ?, 1, 'a-main', 'a-main'), (?, ?, 'mismatch', 0.6, 'x', ?, 1, 'b-main', 'b-main')`,
     a, unit, now(), b, unit, now(),
   );
   ctx.store.run(`UPDATE tasks SET state = 'done' WHERE id IN (?, ?)`, taskA, taskB);
 
-  // Stubbed compiler: a body's score and code follow its text.
+  // Stubbed compiler: a body's score and code follow its text; its code is also where its
+  // references land (effectiveHash), which is what "unchanged on main" compares.
   const realCheck = ctx.verifier.check;
   const realMergeCheck = ctx.verifier.mergeCheck;
   const bodyOf = (text, name) => new RegExp(`int ${name}\\(\\) \\{ ([^}]*) \\}`).exec(text)?.[1] ?? '';
@@ -1640,9 +1643,11 @@ test('revisions: merged functions of a claimed region are reviewed again; the ta
     const ra = bodyOf(text, 'ra');
     const rb = bodyOf(text, 'rb');
     const inlined = text.includes('__forceinline') ? '-inlined' : '';
+    const aHash = ra.replace(/\s+/g, '') === 'return1;' && !inlined ? 'a-main' : `a-${ra}${inlined}`;
+    const bHash = rb === 'return 2;' ? 'b-main' : `b-${rb}`;
     const functions = [
-      { id: a, status: STATUS.MISMATCH, score: ra.includes('worse') ? 0.4 : ra.includes('better') ? 0.8 : inlined ? 0.75 : 0.7, file: unit, codeHash: ra.replace(/\s+/g, '') === 'return1;' && !inlined ? 'a-main' : `a-${ra}${inlined}`, relocations: [], size: { ours: 8, original: 8 } },
-      { id: b, status: STATUS.MISMATCH, score: 0.6, file: unit, codeHash: rb === 'return 2;' ? 'b-main' : `b-${rb}`, relocations: [], size: { ours: 8, original: 8 } },
+      { id: a, status: STATUS.MISMATCH, score: ra.includes('worse') ? 0.4 : ra.includes('better') ? 0.8 : inlined ? 0.75 : 0.7, file: unit, codeHash: aHash, effectiveHash: aHash, relocations: [], size: { ours: 8, original: 8 } },
+      { id: b, status: STATUS.MISMATCH, score: 0.6, file: unit, codeHash: bHash, effectiveHash: bHash, relocations: [], size: { ours: 8, original: 8 } },
     ];
     return { check: { annotationErrors: [], units: [{ file: unit, compiled: true, lintErrors: [], unannotated: [], bindings: {}, inferred: [], includes: [], errors: [], functions }] }, rec: { conflicts: [], unknown: [], learned: [], learnedAddresses: [] }, changedHeaders: [], units: [unit] };
   };
@@ -2620,11 +2625,28 @@ test('byte map and main compare use committed measurements independently of atte
   const header = 'include/map_fixture.h';
   const id = store.ensureSymbol({ kind: 'function', versionId: version, addr, size: 8, unit }).symbol.id;
   const library = store.ensureSymbol({ kind: 'function', versionId: version, addr: addr + 32, size: 2, library: true }).symbol.id;
+  const interior = store.ensureSymbol({ kind: 'function', versionId: version, addr: addr + 2, size: 3 }).symbol.id;
+  const markInterior = (v, owner) => store.run('INSERT INTO symbol_interior(symbol_id, version_id, owner_id) VALUES (?, ?, ?)', interior, v, owner);
+  assert.throws(() => markInterior(version, interior), /CHECK constraint/);
+  assert.throws(() => markInterior(version, 'absent-owner'), /FOREIGN KEY/);
+  const beforeInterior = store.matchNow();
+  markInterior(version, id);
+  assert.equal(store.matchNow().bytes, beforeInterior.bytes - 3);
+  assert.equal(store.matchNow().functions, beforeInterior.functions - 1);
+  const otherVersion = 'map-interior-version';
+  store.run('INSERT INTO versions (id, sha256, file, size, created_at) SELECT ?, sha256, file, size, created_at FROM versions WHERE id = ?', otherVersion, version);
+  store.run('INSERT INTO symbol_addresses VALUES (?, ?, ?, ?)', interior, otherVersion, addr + 16, 3);
+  assert.throws(() => markInterior(otherVersion, id), /FOREIGN KEY/);
+  assert.equal(store.symbolMap(otherVersion).get(interior).interior_owner_id, null);
+  store.run('UPDATE symbols SET name = ? WHERE id = ?', 'sub_4FA000', id);
+  store.run('UPDATE symbols SET decorated = ?, name = ? WHERE id = ?', '??0?$EncryptedName@$0O@$0?EKAMAIIGNMIMOKAN@@@QAE@AAY0O@$$CBD@Z',
+    'EncryptedName<14,-3700222477>::EncryptedName<14,-3700222477>', library);
   const source = (value) => `// FUNCTION: ${id}\ninline int measured() { return ${value}; }\n`;
   const commit = ctx.repo.commitFiles({ [unit]: '#include "map_fixture.h"\n', [header]: source(1) }, 'map evidence fixture', 'test <test@example.invalid>');
   ctx.tasks.generate();
   const fn = {
     id, addr, file: header, line: 1, status: STATUS.MISMATCH, score: 0.875, size: { ours: 8, original: 8 },
+    demangled: 'measured',
     asm: '0000  mov eax, 1\n0005  ret', differingBytes: 1,
     diffRegions: [{ offset: 1, length: 1, ours: '01', original: '02', sourceLine: 2 }], relocations: [],
   };
@@ -2642,10 +2664,21 @@ test('byte map and main compare use committed measurements independently of atte
     const map = await mapResponse.json();
     assert.equal(map.version, version);
     const row = (symbol) => map.rows.find((r) => r[0] === symbol);
+    assert.equal(row(interior), undefined);
+    const symbols = await (await fetch(url + '/api/symbols')).json();
+    const label = symbols.symbols.find(r => r[0] === interior);
+    assert.equal(label[symbols.columns.indexOf('addr')], addr + 2);
+    assert.equal(label[symbols.columns.indexOf('size')], 3);
+    assert.equal(label[symbols.columns.indexOf('interior_owner_id')], id);
+    assert.equal(row(id)[1], 'measured', 'use the verified listing name instead of an imported address label');
     assert.deepEqual(row(id).slice(2, 13), [addr, 8, unit, 'done', 'mismatch', 0.875, 0, 8, 1, 0, 0]);
     assert.equal(row(id)[14], 1, 'workflow colors use the recorded confirmation, not just a done task');
     assert.equal(row(library)[14], 0);
     assert.equal(row(library)[12], 1, 'library code is navigable but outside the budget');
+    const expectedCtor = 'EncryptedName<14, -5335649033846057485>::EncryptedName';
+    assert.equal(row(library)[1], expectedCtor);
+    const ctorCompare = await (await fetch(`${url}/api/map/${library}/compare`, { headers })).json();
+    assert.equal(ctorCompare.symbol.name, expectedCtor);
     assert.equal((await fetch(url + '/api/map', { headers: { 'if-none-match': mapResponse.headers.get('etag') } })).status, 304);
     assert.equal((await fetch(url + compare)).status, 401, 'original comparison evidence is not public');
     assert.equal(store.get('SELECT count(*) AS n FROM attempts a JOIN tasks t ON t.id = a.task_id WHERE t.symbol_id = ?', id).n, 0);

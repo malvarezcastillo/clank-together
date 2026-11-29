@@ -803,12 +803,13 @@ details.fold-plate[open] > summary { margin-bottom: 12px; }
 .binary-stage {
   --binary-identical: var(--st-d); --binary-confirmed: var(--st-c); --binary-skipped: var(--st-s);
   --binary-flight: var(--st-f); --binary-claimed: var(--st-l); --binary-returned: var(--st-b);
-  --binary-open: var(--st-o); --binary-merged: var(--steel); --binary-unresolved: #b8a064;
+  --binary-open: var(--st-o); --binary-merged: var(--steel);
+  --binary-unresolved: #49c781; --binary-reloc: #b695ee;
 }
 .binary-display, .binary-inspector { min-width: 0; }
 .binary-map-frame {
   --binary-exact: var(--accent); --binary-work: #64707d;
-  --binary-reloc: #968579; --binary-excluded: #353b43; --binary-background: var(--map-well);
+  --binary-excluded: #353b43; --binary-background: var(--map-well);
   --binary-border: var(--map-well); --binary-foreground: var(--fg); --binary-muted: var(--muted);
   position: relative; width: 100%; height: clamp(350px, 55vh, 640px); overflow: hidden;
   border: 1px solid var(--line); border-radius: 6px; background: var(--map-well);
@@ -844,7 +845,7 @@ details.fold-plate[open] > summary { margin-bottom: 12px; }
 .binary-key-score { --swatch: linear-gradient(90deg, hsl(0,75%,55%), hsl(317.5,75%,55%), hsl(275,75%,55%), hsl(232.5,75%,55%), hsl(190,75%,55%)); }
 .binary-map-key .binary-key-score::before { width: 70px; }
 .binary-key-unmeasured { --swatch: var(--binary-open); }
-.binary-key-reloc { --swatch: #968579; }
+.binary-key-reloc { --swatch: var(--binary-reloc); }
 .binary-key-excluded { --swatch: var(--binary-skipped); }
 @media (max-width: 810px) {
   .binary-stage { grid-template-columns: minmax(0, 1fr); }

@@ -3,8 +3,10 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { compileUnits, dockerDeadlineMs, outputBase, run } from '../src/shared/build.js';
+import { compileUnits, dockerDeadlineMs, outputBase, resolveCompileRunner, run } from '../src/shared/build.js';
 import { analyzeCompiled, summarizeCheck } from '../src/shared/check.js';
+import { unitSettings } from '../src/shared/project.js';
+import { writeEditorCompileDb } from '../src/client/ops.js';
 
 const compiler = `
 const fs = require('node:fs');
@@ -39,6 +41,97 @@ test('Docker deadlines scale by work waves, retain floors and explicit overrides
   assert.equal(deadline(348, 4), 1_200_000);
   assert.equal(deadline(10000, 2, 21_600_000), 21_600_000);
   assert.equal(dockerDeadlineMs({ unitCount: 348, jobs: 2, timeoutMs: 25 }), 25);
+});
+
+function mixedProject(project) {
+  return { ...project, compile: {
+    env: { INCLUDE: 'default headers', ONLY_DEFAULT: '1' },
+    shapes: [['/c'], ['-c', '-I${TC}/VC/include', '-I${SRC}/src']],
+    units: { 'src/default.cpp': 0, 'hash/legacy.cpp': 1 },
+    shapeToolchains: { 1: 'legacy' },
+    toolchains: { legacy: { compiler: '${TC}/VC/bin/cl.exe', env: { INCLUDE: '${TC}\\VC\\include;${TC}\\WinSDK\\Include' }, preprocessToStdout: true } },
+  } };
+}
+
+test('named runner is required for each mapped shape, including inferred units', async (t) => {
+  const { dir, cl, project: base } = fixture(t);
+  const project = mixedProject(base);
+  const file = 'hash/new.cpp';
+  const runners = { stub: { type: 'wine', wine: process.execPath, clPath: cl, cache: false, slots: false } };
+  assert.equal(unitSettings(project, file).toolchain, 'legacy');
+  await assert.rejects(compileUnits({ jobDir: dir, project, units: ['src/default.cpp', file], runners }), /hash\/new\.cpp: no runner configured for toolchain "legacy"/);
+  assert.deepEqual(fs.readdirSync(path.join(dir, 'out')), [], 'no group starts when another group has no runner');
+  const inheritedRunner = Object.create({ legacy: runners.stub });
+  assert.throws(() => resolveCompileRunner(inheritedRunner, unitSettings(project, file), file), /no runner configured/);
+  project.compile.shapeToolchains[1] = 'not-defined';
+  assert.throws(() => unitSettings(project, file), /shape 1 must name a secondary toolchain/);
+});
+
+test('named local runner resolves the compiler, source and kit roots for both passes', async (t) => {
+  const { dir, cl, project: base } = fixture(t);
+  const project = mixedProject(base);
+  const kit = path.join(dir, 'named kit');
+  const kitBin = path.join(kit, 'VC', 'bin');
+  fs.mkdirSync(kitBin, { recursive: true });
+  const kitCompiler = path.join(kitBin, 'cl.exe');
+  fs.writeFileSync(kitCompiler, `
+const fs = require('node:fs');
+const path = require('node:path');
+const args = process.argv.slice(2);
+const pre = args.includes('/E');
+const output = JSON.stringify({ args, include: process.env.INCLUDE, kit: process.env.TD_TEST_KIT, inherited: process.env.ONLY_DEFAULT });
+if (pre) process.stdout.write(output);
+else fs.writeFileSync(path.join('out', 'hash_legacy_cpp.obj'), output);
+`);
+  // Node can execute the script as Wine's first argument, regardless of its extension.
+  const file = 'hash/legacy.cpp';
+  const settings = unitSettings(project, file);
+  assert.equal(resolveCompileRunner({ legacy: { type: 'native', toolchainRoot: kit } }, settings, file).clPath, kitCompiler);
+  const host = kit.replace(/\\/g, '/');
+  // Wine is only a supported runner with a POSIX host root.
+  if (process.platform === 'win32') return;
+  const [result] = await compileUnits({ jobDir: dir, project, units: [file], runners: {
+    stub: { type: 'native', clPath: cl },
+    legacy: { type: 'wine', wine: process.execPath, clPath: cl, toolchainRoot: host, cache: false, slots: false,
+      env: { INCLUDE: 'overridden by the shape', TD_TEST_KIT: '${TC}' } },
+  } });
+  assert.equal(result.ok, true, result.log);
+  const root = 'Z:' + host.replace(/\//g, '\\');
+  for (const [output, pre] of [[result.obj, false], [result.pre, true]]) {
+    const { args, include, kit, inherited } = JSON.parse(fs.readFileSync(output, 'utf8'));
+    assert.equal(include, `${root}\\VC\\include;${root}\\WinSDK\\Include`);
+    assert.equal(kit, root);
+    assert.equal(inherited, undefined);
+    assert.ok(args.includes(`-I${root}/VC/include`));
+    assert.equal(args.includes('-c'), !pre);
+    assert.equal(args.includes('/E'), pre);
+    assert.equal(args.some((a) => a.startsWith('/Fi')), false);
+    assert.ok(args.at(-1).endsWith('\\hash\\legacy.cpp'));
+  }
+});
+
+test('clangd uses each available kit and does not reuse the default for missing kits', (t) => {
+  const { dir, project: base } = fixture(t);
+  const project = mixedProject(base);
+  project.compile.compiler = '${TC}/default/cl.exe';
+  fs.writeFileSync(path.join(dir, '.clangd'), 'CompileFlags:\n  CompilationDatabase: .td\n');
+  const root = path.join(dir, 'legacy');
+  const clPath = path.join(root, 'VC', 'bin', 'cl.exe');
+  fs.mkdirSync(path.dirname(clPath), { recursive: true });
+  fs.writeFileSync(clPath, '');
+  const ws = { dir, project, config: { runners: {
+    stub: { type: 'native', toolchainRoot: path.join(dir, 'default') },
+    legacy: { type: 'native', toolchainRoot: root },
+  } } };
+  const db = () => JSON.parse(fs.readFileSync(writeEditorCompileDb(ws), 'utf8'));
+  const [standard, legacy] = db();
+  assert.ok(standard.arguments[0].endsWith('/default/default/cl.exe'));
+  assert.ok(standard.arguments.includes('/imsvcdefault headers'));
+  assert.equal(legacy.arguments[0], clPath.replace(/\\/g, '/'));
+  assert.ok(legacy.arguments.includes('/imsvc' + root.replace(/\\/g, '/') + '/WinSDK/Include'));
+  assert.ok(!legacy.arguments.includes('/imsvcdefault headers'));
+  delete ws.config.runners.legacy;
+  assert.deepEqual(db(), [standard]);
 });
 
 for (const mode of ['compile-timeout', 'pre-timeout', 'error', 'success']) {

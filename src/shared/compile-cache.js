@@ -2,14 +2,13 @@
 // inputs is not compiled again. Contributors share one per machine (every workspace and worktree);
 // the server keeps one in its data directory for verification, merge and baseline builds.
 //
-// Lookup works like ccache's direct mode. The manifest key covers the compiler identity (a local
-// executable's stat, or the container image ID), the flags (with the job directory replaced by a
-// placeholder), the unit's environment, the text of the unit and its prelude, and the list of
-// every file path in the tree (so a header that appears earlier on the include path, or that a
-// `__has_include` probe now finds, is a miss). Each manifest lists the outputs it has seen with the
-// content hash of every project header the unit included then (from /showIncludes); an entry is a
-// hit when all of those headers still hash the same. Compiler and SDK headers are covered by the
-// compiler identity: a toolchain never changes in place.
+// Lookup works like ccache's direct mode. The manifest key covers the selected toolchain and
+// compiler (a local executable's stat, or the container image ID and compiler command), flags
+// (with the job directory replaced by a placeholder), environment, the unit and its prelude,
+// and the list of file paths in the tree (so a header newly found on the include path is a miss).
+// Each manifest lists the outputs it has seen with the content hash of every project header the
+// unit included then (from /showIncludes); an entry is a hit when those headers still hash the
+// same. Compiler and SDK headers are covered by the compiler identity: kits never change in place.
 //
 // Outputs keep the paths of the job directory that produced them: the .obj debug info, the
 // listing and the /P output name sources by absolute path. The analysis matches those by suffix
@@ -50,17 +49,11 @@ function writeAtomic(file, data) {
 }
 
 /** Identity of a compiler executable: path, size and mtime (toolchain dirs are content-named). */
-const compilerIds = new Map();
 export function compilerId(runner) {
   const k = `${runner.type}\0${runner.clPath}\0${runner.wine ?? ''}`;
-  if (!compilerIds.has(k)) {
-    let st = null;
-    try {
-      st = fs.statSync(runner.clPath);
-    } catch {}
-    compilerIds.set(k, `${k}\0${st?.size ?? '-'}\0${st?.mtimeMs ?? '-'}`);
-  }
-  return compilerIds.get(k);
+  let st;
+  try { st = fs.statSync(runner.clPath); } catch {}
+  return `${k}\0${st?.size ?? '-'}\0${st?.mtimeMs ?? '-'}`;
 }
 
 /**
@@ -123,9 +116,8 @@ export class CompileCache {
    * @param {object} p.env          the unit's own environment (filled)
    * @param {string} p.file         the unit, job-relative
    * @param {string|null} p.prelude its forced-include prelude, job-relative
-   * @param {object} p.context      everything else that decides the compile: the compiler identity
-   *                                (a local executable's stat, a container image ID) and the tree's
-   *                                file list (treeListHash)
+   * @param {object} p.context      selected toolchain and compiler, and the tree's file list
+   *                                (treeListHash)
    */
   manifestKey({ runner, args, root, env, file, prelude, context }) {
     const norm = (s) => s.split(root).join('${JOB}');

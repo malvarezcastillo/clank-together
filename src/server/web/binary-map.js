@@ -5,7 +5,7 @@ const binaryMap = (() => {
   const number = new Intl.NumberFormat(undefined, { maximumFractionDigits: 2 });
   const theme = window.matchMedia('(prefers-color-scheme: light)');
   const paletteDefaults = {
-    exact: '#f5b301', unresolved: '#b8a064', work: '#64707d', reloc: '#968579', excluded: '#353b43',
+    exact: '#f5b301', unresolved: '#49c781', work: '#64707d', reloc: '#b695ee', excluded: '#353b43',
     identical: '#f5b301', confirmed: '#3b8fd4', skipped: '#5b6470', flight: '#b46cf0',
     claimed: '#3fbf8f', returned: '#e2554a', open: '#2a2f36', merged: '#8d96a1',
     background: '#121418', border: '#121418', foreground: '#e4e6e9', muted: '#9aa1aa',

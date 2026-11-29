@@ -36,6 +36,62 @@ function run({ objPatch, globalName, nameIndex = new Map(), syms = symbols(), re
   return { result, fn: result.functions[0] };
 }
 
+test('FH3 exactness depends on linked metadata, catch and unwind actions, and the dispatcher', () => {
+  const owner = '?Update@Player@@QAEXXZ';
+  const sym = (name, section, value = 0, type = 0) => ({ name, section, value, type });
+  const rel = (offset, symbolIndex, type = 6) => ({ offset, symbolIndex, type });
+  const body = Buffer.from('558bec6aff6800000000c3', 'hex');
+  const stub = Buffer.from('b800000000e900000000', 'hex');
+  const meta = Buffer.alloc(80);
+  meta.writeUInt32LE(0x19930522); meta.writeUInt32LE(1, 4); meta.writeUInt32LE(1, 12);
+  meta.writeInt32LE(-1, 36); meta.writeUInt32LE(1, 56);
+  const obj = new CoffObject(buildCoff({ sections: [
+    { name: '.text', data: body, relocs: [rel(6, 1)] },
+    { name: '.text$x', data: stub, relocs: [rel(1, 2), rel(6, 3, 20)] },
+    { name: '.xdata$x', data: meta, characteristics: 0x40000040, relocs: [rel(8, 4), rel(16, 6), rel(40, 5), rel(60, 7), rel(76, 8)] },
+    { name: '.text$x', data: Buffer.from('8b8104000000c390c3', 'hex'), relocs: [rel(2, 9, 0x0b)] },
+    { name: '.tls$', data: Buffer.alloc(16), characteristics: 0xc0000040 },
+  ], symbols: [sym(owner, 1, 0, 32), sym('__ehhandler$' + owner, 2, 0, 32), sym('__ehfuncinfo$' + owner, 3), sym('___CxxFrameHandler3', 0),
+    sym('__unwindtable$' + owner, 3, 36), sym('__unwindfunclet$' + owner + '$1', 4, 0, 32), sym('__tryblocktable$' + owner, 3, 44),
+    sym('__catchsym$' + owner + '$0', 3, 64), sym('__catch$' + owner + '$0', 4, 7, 32), sym('_guard', 5, 8)] }));
+  const image = (patch, directory) => {
+    const text = Buffer.alloc(0x110); body.copy(text); text.writeUInt32LE(FN_ADDR + 32, 6);
+    stub.copy(text, 32); text.writeUInt32LE(GLOBAL_ADDR, 33); text.writeInt32LE(CALLEE_ADDR - (FN_ADDR + 42), 38);
+    Buffer.from('8b810c000000c390c3', 'hex').copy(text, 48);
+    const data = Buffer.from(meta);
+    for (const [at, ptr] of [[8, GLOBAL_ADDR + 36], [16, GLOBAL_ADDR + 44], [40, FN_ADDR + 48], [60, GLOBAL_ADDR + 64], [76, FN_ADDR + 55]]) data.writeUInt32LE(ptr, at);
+    patch?.(text, data);
+    const tls = Buffer.alloc(64); tls.writeUInt32LE(0x403000, 32); tls.writeUInt32LE(0x403020, 36);
+    return new PEImage(buildPe({ sections: [{ name: '.text', rva: 0x1000, data: text }, { name: '.rdata', rva: 0x5000, data, characteristics: 0x40000040 },
+      { name: '.tls', rva: 0x3000, data: tls, characteristics: 0xc0000040 }], relocsStripped: true, tls: directory ? { rva: 0x3020, size: 24 } : null }));
+  };
+  const f = fixture();
+  const check = (patch, known = true, size = body.length, directory = true) => compareObject({ obj, pe: image(patch, directory), file: FILE, listing: parseListing(f.listing),
+    annotations: parseAnnotations(f.source, FILE).annotations, symbols: symbols([{ id: 'fn_00001', addr: FN_ADDR, size }, { id: 'gl_guard', addr: 0x403008 }]),
+    nameIndex: new Map([['_guard', 'gl_guard'], ...(known ? [['___CxxFrameHandler3', 'fn_00002']] : [])]) });
+  assert.equal(check().functions[0].status, STATUS.EXACT);
+  assert.equal(check(undefined, true, body.length, false).functions[0].status, STATUS.UNRESOLVED, 'no TLS base to verify the cleanup');
+  // Like a cleanup tail-calling a destructor, the handler tail-calls a known code target.
+  // Redirect through an E9 thunk; only its exact destination is interchangeable.
+  const throughThunk = destination => text => {
+    text.writeInt32LE(64 - 42, 38);
+    text[64] = 0xe9;
+    text.writeInt32LE(destination - (FN_ADDR + 69), 65);
+  };
+  assert.equal(check(throughThunk(CALLEE_ADDR)).functions[0].status, STATUS.EXACT);
+  assert.equal(check(throughThunk(CALLEE_ADDR + 1)).functions[0].status, STATUS.MISMATCH);
+  for (const patch of [(t, d) => d.writeInt32LE(0, 36), t => t[48]++, t => t[50]++, t => t[56]++, t => t[38]++]) {
+    assert.equal(check(patch).functions[0].status, STATUS.MISMATCH);
+  }
+  const unit = check(undefined, false);
+  assert.equal(unit.functions[0].status, STATUS.UNRESOLVED);
+  unit.inferred.push({ symbol: '__ehhandler$' + owner, addr: FN_ADDR + 32 });
+  reconcile({ units: [unit] }, symbols([{ id: 'fn_00003', addr: FN_ADDR + 32 }]));
+  assert.equal(unit.functions[0].status, STATUS.UNRESOLVED, 'learning an address cannot prove a handler');
+  assert.equal(check((t, d) => d.writeUInt32LE(1, 8)).functions[0].status, STATUS.UNRESOLVED);
+  assert.equal(check(undefined, true, body.length + 1).functions[0].status, STATUS.MISMATCH);
+});
+
 test('PE reader maps addresses and base relocations', () => {
   const pe = new PEImage(fixture().pe);
   assert.equal(pe.imageBase, 0x400000);
@@ -297,6 +353,20 @@ function ehImage({ copyDiffers = false } = {}) {
   }));
   return { pe, target: { addr: FN, size: 17 }, COPY, THUNK, CALLEE };
 }
+
+test('only a direct branch may bypass a known five-byte x86 jump thunk', () => {
+  const { pe, target, THUNK, CALLEE } = ehImage();
+  // The first call in the fixture reaches CALLEE. Redirect the catalogued thunk there.
+  const sec = pe.sectionForVa(THUNK);
+  pe.buf.writeInt32LE(CALLEE - THUNK - 5, sec.rawPtr + THUNK - pe.imageBase - sec.rva + 1);
+  const addr = target.addr + 10;
+  const compare = (size, kind) => compareFunction({ addr, origSize: 5, pe,
+    fn: { bytes: Buffer.from('e800000000', 'hex'), relocs: [{ kind: 'rel', width: 4, offset: 1, bias: 0, symbol: { name: '_callee' } }] },
+    resolve: () => 'fn', symbols: new Map([['fn', { addr: THUNK, kind, size }]]) }).status;
+  assert.equal(compare(5, 'function'), STATUS.EXACT);
+  assert.equal(compare(6, 'function'), STATUS.MISMATCH);
+  assert.equal(compare(5, 'global'), STATUS.MISMATCH);
+});
 
 test('a thunk or an EH-only copy of a named function reaches the same code', () => {
   const { pe, target, COPY, THUNK, CALLEE } = ehImage();

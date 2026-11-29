@@ -486,6 +486,55 @@ const matchMap = (() => {
     if (!hotspots.childElementCount) hotspots.append(empty('No known source-fixable gaps in this view.'));
   }
 
+  function referenceDetails(row) {
+    if (!me) {
+      const prompt = el('p');
+      const login = el('a', 'Log in');
+      login.href = '#/login';
+      prompt.append(login, ' with an approved account to see the unresolved references.');
+      return prompt;
+    }
+    const details = el('details');
+    const title = el('summary', 'Show unresolved references');
+    details.append(title);
+    details.addEventListener('toggle', async function load() {
+      if (!details.open) return;
+      details.removeEventListener('toggle', load);
+      const message = el('p', 'Loading recorded references…');
+      details.append(message);
+      try {
+        const result = await api(`/api/map/${encodeURIComponent(row.id)}/compare`);
+        if (!details.isConnected) return;
+        const target = result.measurement?.target;
+        if (result.version !== data.version || target?.status !== row.status || !target.relocations?.some(r => r.unresolved)) {
+          message.textContent = 'No current unresolved-reference details are available for this measurement.';
+          return;
+        }
+        const refs = target.relocations.filter(r => r.unresolved);
+        title.textContent = `Unresolved references (${fmt(refs.length)} sites)`;
+        message.remove();
+        const list = el('ol');
+        let shown = 0;
+        const more = button('Show next 20', page);
+        function page() {
+          const end = Math.min(shown + 20, refs.length);
+          for (; shown < end; shown++) {
+            const r = refs[shown];
+            const item = el('li');
+            item.append(el('code', r.symbol), el('p', `+${address(r.offset)}${r.actual == null ? '' : ` → ${address(r.actual)}`}${r.reason ? ` · ${r.reason}` : ''}`));
+            list.append(item);
+          }
+          more.hidden = shown === refs.length;
+        }
+        details.append(list, more);
+        page();
+      } catch (error) {
+        message.textContent = `Could not load references: ${error.message}`;
+      }
+    });
+    return details;
+  }
+
   function inspectCell(row) {
     const box = $('binary-selection');
     box.replaceChildren();
@@ -498,7 +547,11 @@ const matchMap = (() => {
     actions.append(button('Zoom to function', () => binaryMap.focusRow(row)), compare);
     const file = row.node === scope ? el('span', row.unit ?? row.node.name) : link(row.node, row.unit ?? row.node.name);
     box.append(el('h4', nameOf(row)), el('p', `${row.id} · ${address(row.addr)} · ${row.size == null ? 'size unknown' : bytes(row.size)}`),
-      el('p', `${binaryGeometry.workflowLabels[row.workflowKey]} · ${reason(row)}`), el('p', `Remaining work: ${gainLabel(row)}`), file, actions);
+      el('p', `${binaryGeometry.workflowLabels[row.workflowKey]} · ${reason(row)}`));
+    if (row.kind === 'unresolved') {
+      box.append(el('p', 'The compared bytes match, but the verifier could not confirm every referenced target.'), referenceDetails(row));
+    }
+    box.append(el('p', `${row.kind === 'unresolved' ? 'Known byte gap' : 'Remaining work'}: ${gainLabel(row)}`), file, actions);
   }
 
   function listing(headers, cls) {

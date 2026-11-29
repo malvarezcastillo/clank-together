@@ -8,6 +8,7 @@ import crypto from 'node:crypto';
 import { execFileSync } from 'node:child_process';
 import { PEImage } from '../shared/pe.js';
 import { loadProject } from '../shared/project.js';
+import { decoratedNameIndex } from '../shared/local-constructors.js';
 
 export class Workspace {
   constructor(dir) {
@@ -68,9 +69,7 @@ export class Workspace {
   }
 
   get nameIndex() {
-    const m = new Map();
-    for (const s of this.symbols.values()) if (s.decorated) m.set(s.decorated, s.id);
-    return m;
+    return decoratedNameIndex(this.symbols.values());
   }
 
   findSymbol(query) {

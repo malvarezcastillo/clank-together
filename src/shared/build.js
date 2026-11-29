@@ -93,6 +93,32 @@ export function fillPlaceholders(s, roots) {
   return s.replaceAll('${SRC}', roots.src).replaceAll('${TC}', roots.tc ?? '');
 }
 
+/** Resolves a named compiler against its configured kit, never against the default runner. */
+export function resolveCompileRunner(runners, { toolchain, compiler, preprocessToStdout }, file) {
+  const runner = Object.hasOwn(runners ?? {}, toolchain) && runners[toolchain];
+  if (!runner) throw new Error(`${file}: no runner configured for toolchain "${toolchain}"`);
+  const { type, toolchainRoot: root } = runner;
+  if (type !== 'docker' && type !== 'native' && type !== 'wine') throw new Error(`${file}: unknown compiler runner type "${type}" for toolchain "${toolchain}"`);
+  if (!compiler) return runner;
+
+  const relative = /^\$\{TC\}[\\/]([^:$\x00\r\n]+)$/.exec(compiler)?.[1].split(/[\\/]/);
+  if (!relative || relative.some((part) => !part || /[. ]$/.test(part))) {
+    throw new Error(`${file}: compiler for toolchain "${toolchain}" must be a path inside \${TC}`);
+  }
+  const hostRoot = type === 'wine' && typeof root === 'string' ? root.replace(/^Z:(?=[\\/])/i, '').replace(/\\/g, '/') : root;
+  const paths = type === 'docker' ? path.win32 : type === 'wine' ? path.posix : path;
+  if (typeof hostRoot !== 'string' || !paths.isAbsolute(hostRoot) || (type === 'docker' && !/^[A-Za-z]:[\\/]/.test(hostRoot))) {
+    throw new Error(`${file}: runner for toolchain "${toolchain}" needs an absolute toolchainRoot`);
+  }
+  if (type === 'docker' && !runner.image) throw new Error(`${file}: no Docker image configured for toolchain "${toolchain}"`);
+  const clPath = paths.join(hostRoot, ...relative);
+  if (type !== 'docker' && !fs.statSync(clPath, { throwIfNoEntry: false })?.isFile()) {
+    throw new Error(`${file}: compiler for toolchain "${toolchain}" not found at ${clPath}`);
+  }
+  const toolchainRoot = type === 'wine' ? 'Z:' + hostRoot.replace(/\//g, '\\') : root;
+  return { ...runner, clPath, toolchainRoot, preprocessToStdout };
+}
+
 /**
  * A unit's linkage prelude (project.unitPrelude): `<dir>/<unit path>.h`, forced into the unit with /FI
  * ahead of its own text. It holds the explicit-template declarations that keep standard-library code
@@ -105,7 +131,7 @@ export function unitPrelude(project, file, exists) {
   return exists(rel) ? rel : null;
 }
 
-function clArgs({ cflags, includeDirs, src, out, toPath, roots, prelude = null }) {
+function clArgs({ cflags, includeDirs, src, out, toPath, roots, prelude = null, preprocessToStdout }) {
   const flags = cflags.map((f) => fillPlaceholders(f, roots));
   const inc = includeDirs.map((d) => `/I${toPath(d)}`);
   const fi = prelude ? [`/FI${toPath(prelude)}`] : [];
@@ -115,7 +141,10 @@ function clArgs({ cflags, includeDirs, src, out, toPath, roots, prelude = null }
   // `key`: everything that decides the outputs except where they are written (the cache key).
   const key = [...flags, ...inc, ...fi, '/showIncludes', '/Z7', '/FAcs', toPath(src)];
   const compile = [...flags, ...inc, ...fi, '/showIncludes', '/Z7', '/FAcs', `/Fa${toPath(out + '.cod')}`, `/Fo${toPath(out + '.obj')}`, toPath(src)];
-  const preprocess = [...flags.filter((f) => f.toLowerCase() !== '/c'), ...inc, ...fi, '/P', `/Fi${toPath(out + '.i')}`, toPath(src)];
+  const preFlags = flags.filter((f) => !/^[/-]c$/.test(f)); // /C is a separate option: preserve comments
+  // VC9 lacks /Fi. /E keeps the #line directives needed by lint; the runner writes stdout to .i.
+  const preOutput = preprocessToStdout ? ['/E'] : ['/P', `/Fi${toPath(out + '.i')}`];
+  const preprocess = [...preFlags, ...inc, ...fi, ...preOutput, toPath(src)];
   return { key, compile, preprocess };
 }
 
@@ -145,17 +174,22 @@ export function dockerDeadlineMs({ timeoutMs = 120_000, unitCount, jobs = 1, sca
 export async function compileUnits({ jobDir, units, project, runners, timeoutMs = 120_000, scaleTimeout = false, preprocess = () => true, cache = null }) {
   const byToolchain = new Map();
   for (const file of units) {
-    const { cflags, toolchain, env } = unitSettings(project, file);
-    if (!byToolchain.has(toolchain)) byToolchain.set(toolchain, []);
-    byToolchain.get(toolchain).push({ file, cflags, env, pre: preprocess(file) });
+    const settings = unitSettings(project, file);
+    const { toolchain, cflags, env, compiler } = settings;
+    let group = byToolchain.get(toolchain);
+    if (!group) {
+      group = { runner: resolveCompileRunner(runners, settings, file), compiler, list: [] };
+      byToolchain.set(toolchain, group);
+    } else if (group.compiler !== compiler) {
+      throw new Error(`${file}: conflicting compiler selections for toolchain "${toolchain}"`);
+    }
+    group.list.push({ file, cflags, env, pre: preprocess(file) });
   }
   const results = [];
-  for (const [toolchain, list] of byToolchain) {
-    const runner = runners?.[toolchain];
-    if (!runner) throw new Error(`no runner configured for toolchain "${toolchain}"`);
-    if (runner.type === 'docker') results.push(...(await runDocker({ jobDir, list, project, runner, cache, timeoutMs: dockerDeadlineMs({ timeoutMs, unitCount: list.length, jobs: runner.jobs, scaleTimeout }) })));
-    else if (runner.type === 'native' || runner.type === 'wine') results.push(...(await runLocal({ jobDir, list, project, runner, timeoutMs })));
-    else throw new Error(`unknown runner type "${runner.type}"`);
+  for (const [toolchain, { runner, compiler, list }] of byToolchain) {
+    const named = compiler !== undefined;
+    if (runner.type === 'docker') results.push(...(await runDocker({ jobDir, list, project, toolchain, runner, named, cache, timeoutMs: dockerDeadlineMs({ timeoutMs, unitCount: list.length, jobs: runner.jobs, scaleTimeout }) })));
+    else results.push(...(await runLocal({ jobDir, list, project, toolchain, runner, named, timeoutMs })));
   }
   return results;
 }
@@ -198,23 +232,26 @@ async function imageId(docker, image) {
 // Docker runner (the server). With `cache` (compileUnits), units whose inputs match an earlier
 // compile take its outputs and only the rest go into the container; when every unit hits, no
 // container starts. The container runs the image by ID, the same ID the cache key holds. Each
-// unit's /P pass runs alongside its compile; its output is kept only when the compile succeeds.
-async function runDocker({ jobDir, list, project, runner, timeoutMs, cache: cacheOptions = null }) {
+// unit's preprocessing pass runs alongside its compile; its output is kept only on success.
+async function runDocker({ jobDir, list, project, toolchain, runner, named, timeoutMs, cache: cacheOptions = null }) {
   const toPath = (rel) => 'Z:\\job' + (rel ? '\\' + rel.replace(/\//g, '\\') : '');
   const roots = { src: 'Z:\\job', tc: runner.toolchainRoot ?? 'Z:\\opt\\toolchain' };
   const jobs = runner.jobs ?? 1;
   const docker = runner.docker ?? 'docker';
+  const { preprocessToStdout } = runner;
+  const compiler = named ? `${shQuote(runner.wine ?? 'wine')} ${shQuote(runner.clPath)}` : 'td_cl';
   const results = new Array(list.length);
   const id = cacheOptions ? await imageId(docker, runner.image) : null;
   const cache = id ? new CompileCache({ jobDir, dir: cacheOptions.dir, capMb: cacheOptions.capMb }) : null;
-  const context = cache ? { image: id, tree: treeListHash(jobDir, [...project.sourceDirs, ...project.includeDirs]) } : null;
+  const context = cache ? { image: id, tree: treeListHash(jobDir, [...project.sourceDirs, ...project.includeDirs]),
+    ...(named && { toolchain, compiler, tc: roots.tc, preprocessToStdout }) } : null;
   const todo = [];
   // One script per unit, run `jobs` at a time inside the container.
   list.forEach(({ file, cflags, env, pre }, i) => {
     const out = `out/${outputBase(file)}`;
     const prelude = unitPrelude(project, file, (rel) => fs.existsSync(path.join(jobDir, rel)));
-    const { key: keyArgs, compile, preprocess } = clArgs({ cflags, includeDirs: project.includeDirs, src: file, out, toPath, roots, prelude });
-    const filled = fillEnv(env, roots);
+    const { key: keyArgs, compile, preprocess } = clArgs({ cflags, includeDirs: project.includeDirs, src: file, out, toPath, roots, prelude, preprocessToStdout });
+    const filled = fillEnv(named ? { ...runner.env, ...env } : env, roots);
     clearOutputs(jobDir, file);
     const key = cache ? cache.manifestKey({ runner, args: keyArgs, root: roots.src, env: filled, file, prelude, context }) : null;
     const hit = key && cache.restore(key, path.join(jobDir, out), { wantPre: pre, root: roots.src });
@@ -225,12 +262,16 @@ async function runDocker({ jobDir, list, project, runner, timeoutMs, cache: cach
     todo.push({ i, file, pre, key });
     const log = shQuote(`/job/${out}.log`);
     const preLog = shQuote(`/job/${out}.pre.log`);
-    const exports = Object.entries(filled).map(([k, v]) => `export ${k}=${shQuote(v)}`);
+    const exports = Object.entries(filled).map(([k, v]) => {
+      if (!/^[A-Za-z_][A-Za-z0-9_]*$/.test(k)) throw new Error(`${file}: invalid Docker environment variable ${JSON.stringify(k)}`);
+      return `export ${k}=${shQuote(v)}`;
+    });
     const status = shQuote(`/job/${out}.status`);
-    const cl = (args) => `td_cl ${args.map(shQuote).join(' ')}`;
-    const unit = ['. /opt/td/env.sh', ...exports, `echo '== ${file}' > ${log}`,
+    const cl = (args) => `${compiler} ${args.map(shQuote).join(' ')}`;
+    const preRedirect = preprocessToStdout ? `> ${shQuote(`/job/${out}.i`)} 2> ${preLog}` : `> ${preLog} 2>&1`;
+    const unit = ['. /opt/td/env.sh', ...exports, `printf '%s\\n' ${shQuote(`== ${file}`)} > ${log}`,
       ...(pre
-        ? [`${cl(preprocess)} > ${preLog} 2>&1 &`, 'p=$!', `${cl(compile)} >> ${log} 2>&1; c=$?`, 'wait $p; q=$?',
+        ? [`${cl(preprocess)} ${preRedirect} &`, 'p=$!', `${cl(compile)} >> ${log} 2>&1; c=$?`, 'wait $p; q=$?',
           `[ $c -eq 0 ] || { echo failed > ${status}; exit 1; }`, `cat ${preLog} >> ${log}`, `[ $q -eq 0 ] || { echo failed > ${status}; exit 1; }`]
         : [`${cl(compile)} >> ${log} 2>&1 || { echo failed > ${status}; exit 1; }`]),
       `echo complete > ${status}`];
@@ -289,9 +330,9 @@ async function runDocker({ jobDir, list, project, runner, timeoutMs, cache: cach
 
 // Local runners (contributors): each compiler process takes a machine-wide slot (slots.js), so
 // several agents compiling at once share the cores instead of oversubscribing them, and each
-// unit's outputs go through the machine-wide compile cache (compile-cache.js). The /P pass runs
-// alongside the compile; it is discarded when the compile fails.
-async function runLocal({ jobDir, list, project, runner, timeoutMs }) {
+// unit's outputs go through the machine-wide compile cache (compile-cache.js). The preprocessing
+// pass runs alongside the compile; it is discarded when the compile fails.
+async function runLocal({ jobDir, list, project, toolchain, runner, named, timeoutMs }) {
   const absJob = path.resolve(jobDir);
   const toPath =
     runner.type === 'wine'
@@ -299,7 +340,9 @@ async function runLocal({ jobDir, list, project, runner, timeoutMs }) {
       : (rel) => path.join(absJob, rel);
   const roots = { src: toPath('').replace(/[\\/]$/, ''), tc: runner.toolchainRoot };
   const cache = new CompileCache({ jobDir: absJob, dir: runner.cache === false ? null : undefined });
-  const context = cache.enabled ? { compiler: compilerId(runner), tree: treeListHash(absJob, [...project.sourceDirs, ...project.includeDirs]) } : null;
+  const runnerEnv = named ? fillEnv(runner.env, roots) : runner.env;
+  const context = cache.enabled ? { compiler: compilerId(runner), tree: treeListHash(absJob, [...project.sourceDirs, ...project.includeDirs]),
+    ...(named && { toolchain, tc: roots.tc, preprocessToStdout: runner.preprocessToStdout, runnerEnv }) } : null;
   const slot = runner.slots === false ? async () => () => {} : () => acquireSlot();
   const results = new Array(list.length);
   let next = 0;
@@ -308,11 +351,11 @@ async function runLocal({ jobDir, list, project, runner, timeoutMs }) {
       const i = next++;
       const { file, cflags, env: unitEnv, pre: wantPre } = list[i];
       const filled = fillEnv(unitEnv, roots);
-      const env = { ...process.env, ...(runner.env ?? {}), ...filled };
+      const env = { ...process.env, ...runnerEnv, ...filled };
       const out = `out/${outputBase(file)}`;
       const base = path.join(absJob, out);
       const prelude = unitPrelude(project, file, (rel) => fs.existsSync(path.join(absJob, rel)));
-      const { key: keyArgs, compile, preprocess } = clArgs({ cflags, includeDirs: project.includeDirs, src: file, out, toPath, roots, prelude });
+      const { key: keyArgs, compile, preprocess } = clArgs({ cflags, includeDirs: project.includeDirs, src: file, out, toPath, roots, prelude, preprocessToStdout: runner.preprocessToStdout });
       const [cmd, pre] = runner.type === 'wine' ? [runner.wine ?? 'wine', [runner.clPath]] : [runner.clPath, []];
       clearOutputs(jobDir, file);
       const key = cache.enabled ? cache.manifestKey({ runner, args: keyArgs, root: roots.src, env: filled, file, prelude, context }) : null;
@@ -321,15 +364,15 @@ async function runLocal({ jobDir, list, project, runner, timeoutMs }) {
         results[i] = { ...collect(jobDir, file, hit.log, { completed: true, timedOut: false, wantPre }), cached: true };
         continue;
       }
-      const step = async (args) => {
+      const step = async (args, stdoutFile) => {
         const release = await slot();
         try {
-          return await run(cmd, [...pre, ...args], { timeoutMs, env, cwd: absJob });
+          return await run(cmd, [...pre, ...args], { timeoutMs, env, cwd: absJob, stdoutFile });
         } finally {
           release();
         }
       };
-      const [a, b] = await Promise.all([step(compile), wantPre ? step(preprocess) : { code: 0, output: '', timedOut: false }]);
+      const [a, b] = await Promise.all([step(compile), wantPre ? step(preprocess, runner.preprocessToStdout ? base + '.i' : undefined) : { code: 0, output: '', timedOut: false }]);
       const timedOut = a.timedOut || (a.code === 0 && b.timedOut);
       const log = `== ${file}\n${a.output}${a.code === 0 ? b.output : ''}${timedOut ? '\n[build timed out]' : ''}`;
       results[i] = collect(jobDir, file, log, { completed: a.code === 0 && b.code === 0, timedOut, wantPre });
@@ -341,16 +384,22 @@ async function runLocal({ jobDir, list, project, runner, timeoutMs }) {
   return results;
 }
 
-export function run(cmd, args, { timeoutMs = 120_000, env, cwd, onTimeout } = {}) {
+export function run(cmd, args, { timeoutMs = 120_000, env, cwd, onTimeout, stdoutFile } = {}) {
   return new Promise((resolve, reject) => {
-    const child = spawn(cmd, args, { env, cwd, windowsHide: true });
+    const fd = stdoutFile === undefined ? null : fs.openSync(stdoutFile, 'w');
+    let child;
+    try {
+      child = spawn(cmd, args, { env, cwd, windowsHide: true, ...(fd === null ? {} : { stdio: ['ignore', fd, 'pipe'] }) });
+    } finally {
+      if (fd !== null) fs.closeSync(fd);
+    }
     let output = '';
     let timedOut = false;
     let cancellation = Promise.resolve();
     const cap = (d) => {
       if (output.length < 200_000) output += d.toString();
     };
-    child.stdout.on('data', cap);
+    child.stdout?.on('data', cap);
     child.stderr.on('data', cap);
     const t = setTimeout(() => {
       timedOut = true;

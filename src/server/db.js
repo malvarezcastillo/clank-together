@@ -4,6 +4,7 @@ import { DatabaseSync } from 'node:sqlite';
 import crypto from 'node:crypto';
 import { formatSymbolId } from '../shared/annotations.js';
 import { STATUS, relocOnly } from '../shared/compare.js';
+import { decoratedNameIndex } from '../shared/local-constructors.js';
 
 // Accounts. Registrations stay 'pending' until approved unless auto-approval is on.
 // Approved users create API tokens for their agents; the browser uses short-lived
@@ -81,6 +82,21 @@ CREATE TABLE IF NOT EXISTS symbol_addresses (
   PRIMARY KEY (symbol_id, version_id),
   UNIQUE (version_id, addr)
 );
+
+-- Preserve interior labels and their historical extents; they are not independent code.
+CREATE TABLE IF NOT EXISTS symbol_interior (
+  symbol_id TEXT NOT NULL,
+  version_id TEXT NOT NULL,
+  owner_id TEXT NOT NULL,
+  PRIMARY KEY (symbol_id, version_id),
+  CHECK (symbol_id <> owner_id),
+  FOREIGN KEY (symbol_id, version_id) REFERENCES symbol_addresses(symbol_id, version_id),
+  FOREIGN KEY (owner_id, version_id) REFERENCES symbol_addresses(symbol_id, version_id)
+);
+CREATE VIEW IF NOT EXISTS independent_symbol_addresses AS
+  SELECT a.* FROM symbol_addresses a WHERE NOT EXISTS (
+    SELECT 1 FROM symbol_interior i WHERE i.symbol_id = a.symbol_id AND i.version_id = a.version_id
+  );
 
 CREATE TABLE IF NOT EXISTS id_counters (prefix TEXT PRIMARY KEY, next INTEGER NOT NULL);
 
@@ -579,7 +595,7 @@ export class Store {
       `SELECT COUNT(*) AS functions, COALESCE(SUM(a.size), 0) AS bytes,
               COALESCE(SUM(a.size * COALESCE(fs.score, 0)), 0) AS weighted,
               COALESCE(SUM(CASE WHEN fs.status IN ('exact', 'match_unresolved') THEN a.size ELSE 0 END), 0) AS exactBytes
-         FROM symbols s JOIN symbol_addresses a ON a.symbol_id = s.id AND a.version_id = ?
+         FROM symbols s JOIN independent_symbol_addresses a ON a.symbol_id = s.id AND a.version_id = ?
          LEFT JOIN func_status fs ON fs.symbol_id = s.id
         WHERE s.kind = 'function' AND s.library = 0 AND s.skip_reason IS NULL`,
       v.id,
@@ -626,17 +642,18 @@ export class Store {
     return { symbol: this.get('SELECT * FROM symbols WHERE id = ?', id), created: true };
   }
 
-  /** ID -> {id, kind, name, decorated, library, unit, addr, size} for one version. */
+  /** Full versioned lookup, including the original VA and owner of catalogued interior labels. */
   symbolMap(versionId) {
     const rows = this.all(
-      `SELECT s.id, s.kind, s.name, s.decorated, s.library, s.unit, a.addr, a.size
-         FROM symbols s LEFT JOIN symbol_addresses a ON a.symbol_id = s.id AND a.version_id = ?`,
+      `SELECT s.id, s.kind, s.name, s.decorated, s.library, s.unit, a.addr, a.size, i.owner_id AS interior_owner_id
+         FROM symbols s LEFT JOIN symbol_addresses a ON a.symbol_id = s.id AND a.version_id = ?
+         LEFT JOIN symbol_interior i ON i.symbol_id = a.symbol_id AND i.version_id = a.version_id`,
       versionId,
     );
     return new Map(rows.map((r) => [r.id, { ...r, library: !!r.library }]));
   }
 
   nameIndex() {
-    return new Map(this.all('SELECT decorated, id FROM symbols WHERE decorated IS NOT NULL').map((r) => [r.decorated, r.id]));
+    return decoratedNameIndex(this.all("SELECT decorated, id, kind, name FROM symbols WHERE decorated IS NOT NULL OR (kind = 'vtable' AND name LIKE '??_7%')"));
   }
 }

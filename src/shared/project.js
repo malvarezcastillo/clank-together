@@ -37,8 +37,9 @@ const SOURCE_EXT = new Set([...UNIT_EXT, '.h', '.hpp', '.inl', '.inc']);
 export function loadProject(repoDir, readFile = (file) => readProjectFile(repoDir, file)) {
   const cfg = JSON.parse(readFile('data/decomp.json') ?? '{}');
   const project = { ...DEFAULT_PROJECT, ...cfg, matchPolicy: { ...DEFAULT_PROJECT.matchPolicy, ...(cfg.matchPolicy ?? {}) } };
-  // Optional exact per-unit command lines: { env, shapes: [[args]], units: { file: shapeIndex } }.
-  // Args may use ${SRC} (repo root) and ${TC} (toolchain root); the runner fills them in.
+  // Exact per-unit command lines: { compiler, env, shapes: [[args]], units: { file: shapeIndex } }.
+  // shapeToolchains optionally selects a named runner and its toolchains[name] compiler/env.
+  // Args may use ${SRC} (repo root) and ${TC} (the selected toolchain root).
   if (cfg.compileCommands) {
     const commands = readFile(cfg.compileCommands);
     if (commands === null) throw new Error(`missing compile commands: ${cfg.compileCommands}`);
@@ -139,7 +140,19 @@ function readProjectFile(repoDir, file) {
 export function unitSettings(project, file) {
   // A unit the build list does not have yet compiles the way it will once it is added (merge.js).
   const shape = project.compile?.units ? inferShape(project, file) : undefined;
-  if (shape !== undefined && shape !== null) return { cflags: project.compile.shapes[shape], toolchain: project.toolchain, env: project.compile.env ?? {} };
+  if (shape !== undefined && shape !== null) {
+    const { compile } = project;
+    const cflags = compile.shapes[shape];
+    if (Object.hasOwn(compile.shapeToolchains ?? {}, shape)) {
+      const toolchain = compile.shapeToolchains[shape];
+      const spec = typeof toolchain === 'string' && toolchain && Object.hasOwn(compile.toolchains ?? {}, toolchain) && compile.toolchains[toolchain];
+      if (!spec || typeof spec.compiler !== 'string' || !spec.compiler || toolchain === project.toolchain) {
+        throw new Error(`${file}: shape ${shape} must name a secondary toolchain with a compiler entry (got ${JSON.stringify(toolchain)})`);
+      }
+      return { cflags, toolchain, env: spec.env ?? {}, compiler: spec.compiler, preprocessToStdout: spec.preprocessToStdout === true };
+    }
+    return { cflags, toolchain: project.toolchain, env: compile.env ?? {} };
+  }
   let cflags = project.cflags;
   let toolchain = project.toolchain;
   for (const o of project.fileOverrides ?? []) {

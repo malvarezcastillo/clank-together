@@ -4,6 +4,11 @@
 import crypto from 'node:crypto';
 import { insnAt, normalizePath } from './listing.js';
 import { FUNCTION_KINDS, hex } from './annotations.js';
+import { compareX86Handler } from './x86-eh.js';
+import { localConstructorLookup } from './local-constructors.js';
+import { localVtableLookup } from './local-vtables.js';
+import { createLocalDataLookup } from './local-data.js';
+import { createLocalCodeProof } from './local-code.js';
 
 export const STATUS = {
   EXACT: 'exact', // every byte and every relocation target matches
@@ -158,7 +163,7 @@ export function bindAnnotations({ listing, file, annotations, nameIndex = new Ma
  * @param {Map<string, string>} p.nameIndex decorated name -> ID, learned from already-merged code
  * @param {import('./pe.js').PEImage} p.pe
  */
-export function compareObject({ obj, listing, file, annotations, symbols, nameIndex = new Map(), pe }) {
+export function compareObject({ obj, listing, file, annotations, symbols, nameIndex = new Map(), pe, sizeAt }) {
   const objFns = new Map(obj.functions().map((f) => [f.name, f]));
   const sizes = new Map([...objFns].map(([n, f]) => [n, f.bytes.length]));
   const found = bindAnnotations({ listing, file, annotations, nameIndex, symbols, sizes, locations: obj.functionLines() });
@@ -167,12 +172,17 @@ export function compareObject({ obj, listing, file, annotations, symbols, nameIn
   // unit that defines one: it is known by its object and name (Foo_Scripts.obj|s_ScriptFunctions),
   // never by the name alone, which would tie every unit's table to one address.
   const unitObj = file.replace(/\.[^./\\]+$/, '') + '.obj';
-  const local = new Set(obj.dataSymbols().filter((s) => s.storageClass === 3 && !obj.literal(s)).map((s) => s.name));
+  const local = new Map(obj.dataSymbols().filter(s => s.storageClass === 3 && !obj.literal(s)).map(s => [s.name, s]));
   const qualify = (name) => (local.has(name) ? `${unitObj}|${name}` : name);
   const bindings = new Map([...found.bindings].map(([sym, id]) => [qualify(sym), id]));
-  const resolve = (name) => bindings.get(name) ?? nameIndex.get(name) ?? null;
+  const localConstructor = localConstructorLookup(obj, objFns, pe, symbols, nameIndex, bindings);
+  const localTable = localVtableLookup({ obj, functions: objFns, pe, symbols, nameIndex, bindings, unitObj, locals: local });
+  const localData = createLocalDataLookup({ obj, unitObj, symbols, nameIndex, functions: objFns, bindings });
+  const resolve = (name) => bindings.get(name) ?? nameIndex.get(name) ?? localConstructor(name) ?? localTable(name) ?? localData(name);
   const withLocalNames = (fn) =>
     fn.relocs.some((r) => local.has(r.symbol?.name)) ? { ...fn, relocs: fn.relocs.map((r) => (local.has(r.symbol?.name) ? { ...r, symbol: { ...r.symbol, name: qualify(r.symbol.name) } } : r)) } : fn;
+  const eh = !obj.is64 && !pe.is64 ? { obj, functions: objFns, pe, known: (name) => symbols.get(resolve(qualify(name)))?.addr } : null;
+  if (eh) eh.proveCode = createLocalCodeProof({ ...eh, symbols, sizeAt });
   const procsBySymbol = new Map(listing.procs.map((p) => [p.symbol, p]));
 
   const functions = [];
@@ -192,7 +202,7 @@ export function compareObject({ obj, listing, file, annotations, symbols, nameIn
         folded.push({ ...base, status: sym?.addr == null ? STATUS.NO_ADDRESS : STATUS.MISSING, score: 0 });
         continue;
       }
-      const r = compareFunction({ fn: withLocalNames(fn), addr: sym.addr, origSize: sym.size, pe, resolve, symbols, proc: procsBySymbol.get(symbol), literalOf: (s) => obj.literal(s) });
+      const r = compareFunction({ fn: withLocalNames(fn), addr: sym.addr, origSize: sym.size, pe, resolve, symbols, proc: procsBySymbol.get(symbol), literalOf: (s) => obj.literal(s), eh });
       folded.push({ ...base, addr: sym.addr, status: r.status, score: r.score, size: r.size });
       continue;
     }
@@ -205,7 +215,7 @@ export function compareObject({ obj, listing, file, annotations, symbols, nameIn
       continue;
     }
     const proc = procsBySymbol.get(symbol);
-    const r = compareFunction({ fn: withLocalNames(fn), addr: sym.addr, origSize: sym.size, pe, resolve, symbols, proc, literalOf: (s) => obj.literal(s) });
+    const r = compareFunction({ fn: withLocalNames(fn), addr: sym.addr, origSize: sym.size, pe, resolve, symbols, proc, literalOf: (s) => obj.literal(s), eh });
     inferred.push(...r.inferred);
     delete r.inferred;
     const deletingDestructor = /^\?\?1/.test(symbol) && isDeletingDestructor(pe, sym.addr, sym.size);
@@ -297,7 +307,7 @@ function literalKey(bytes, name) {
 }
 
 /** Compares one compiled function with the original bytes at `addr`. */
-export function compareFunction({ fn, addr, origSize, pe, resolve, symbols, proc, literalOf }) {
+export function compareFunction({ fn, addr, origSize, pe, resolve, symbols, proc, literalOf, eh }) {
   const ours = fn.bytes;
   const compareLen = Math.max(ours.length, origSize || 0);
   const orig = pe.read(addr, compareLen);
@@ -383,8 +393,38 @@ export function compareFunction({ fn, addr, origSize, pe, resolve, symbols, proc
       continue;
     }
 
+    if (eh && ok && symName === `__ehhandler$${fn.name}` && (target?.addr == null || target.addr === actual)) {
+      let missing;
+      const proof = origSize === ours.length && r.kind === 'abs' && addend === 0
+        ? compareX86Handler(eh, fn, r.symbol, actual, addr, reason => { missing = reason; }) : null;
+      relocResults.push({ offset: r.offset, symbol: symName, id, actual, ok: proof?.ok ?? true,
+        unresolved: !proof, structural: true, reason: proof?.reason ?? (proof ? null : missing ?? (!origSize
+          ? 'original function size unknown; cannot verify handler ownership at this offset' : 'unverified x86 EH handler or metadata')) });
+      note(r, symName, target, addend);
+      continue;
+    }
+
+    if (eh?.proveCode && ok && target?.addr !== actual && origSize === ours.length && r.kind === 'rel' && !r.bias && !addend &&
+        (ours[r.offset - 1] === 0xe8 || ours[r.offset - 1] === 0xe9) && orig[r.offset - 1] === ours[r.offset - 1]) {
+      const proof = eh.proveCode(r.symbol, actual);
+      // For a bound name, a second entry is interchangeable only if both linked
+      // bodies independently implement this object's definition, including its references.
+      if (proof && (target?.addr == null || (proof.ok && target.kind === 'function' && eh.proveCode(r.symbol, target.addr)?.ok))) {
+        relocResults.push({ offset: r.offset, symbol: symName, id, actual, ok: proof.ok, unresolved: false, structural: true, reason: proof.reason ?? null });
+        note(r, symName, target ?? (proof.ok ? { addr: actual } : null), addend);
+        continue;
+      }
+    }
+
     if (ok && target && target.addr != null) {
-      if (target.addr !== actual && !sameTarget(pe, target, actual)) {
+      // The symbol can name the thunk while the original CALL goes straight to its body.
+      // This equivalence does not apply to an address-taken function (pointer identity).
+      const bypassesThunk = target.addr !== actual && !pe.is64 && target.kind === 'function' && target.size === 5 &&
+        r.kind === 'rel' && !r.bias && !addend && (ours[r.offset - 1] === 0xe8 || ours[r.offset - 1] === 0xe9) &&
+        orig[r.offset - 1] === ours[r.offset - 1] && pe.isCode(actual) && pe.isCode(target.addr) &&
+        pe.inFile(target.addr + 4) && pe.sectionForVa(target.addr) === pe.sectionForVa(target.addr + 4) &&
+        pe.read(target.addr, 1)[0] === 0xe9 && ((target.addr + 5 + pe.readU32(target.addr + 1)) >>> 0) === actual;
+      if (target.addr !== actual && !bypassesThunk && (symName.includes('.obj|') || !sameTarget(pe, target, actual))) {
         ok = false;
         reason = `references ${id} (0x${hex(target.addr)}) but original references 0x${hex(actual)}`;
       }

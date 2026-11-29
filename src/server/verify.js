@@ -47,8 +47,8 @@ export const BUILD_READY = "COALESCE(json_extract(result_json, '$.buildRetry.ret
 export const encodeCheck = (value) => gzipSync(JSON.stringify(value), { level: 6 });
 export const decodeCheck = (stored) => JSON.parse(typeof stored === 'string' ? stored : gunzipSync(stored).toString('utf8'));
 
-const CHECK_FORMAT = 4;
-const LEGACY_CHECK_FORMAT = 3;
+const CHECK_FORMAT = 5;
+const LEGACY_CHECK_FORMATS = new Set([3, 4]);
 
 /**
  * A unit the compiler crashed on (fatal error C1001, internal compiler error): under wine the
@@ -342,7 +342,7 @@ export class Verifier {
     const syncedThrough = this.store.get(`SELECT COALESCE(MAX(id), 0) AS id FROM batches WHERE state = 'queued' AND kind IN ('code', 'maintenance')`).id;
     let current = false;
     try {
-      current = this.repo.remoteMerged(this.config.pushRemote) && this.repo.isClean();
+      current = this.projectHead === this.repo.head() && this.repo.remoteMerged(this.config.pushRemote) && this.repo.isClean();
     } catch { /* syncRepository reports why */ }
     if (!current) {
       this.needsSync = true;
@@ -731,7 +731,7 @@ export class Verifier {
       try {
         const candidate = decodeCheck(row.check_json);
         const s = candidate.cacheSnapshot;
-        if ((s?.format !== CHECK_FORMAT && s?.format !== LEGACY_CHECK_FORMAT) || s.head !== row.head || s.context !== snapshot.context || !s.overrides || !Array.isArray(candidate.check?.units)) continue;
+        if ((s?.format !== CHECK_FORMAT && !LEGACY_CHECK_FORMATS.has(s?.format)) || s.head !== row.head || s.context !== snapshot.context || !s.overrides || !Array.isArray(candidate.check?.units)) continue;
         for (const u of candidate.check.units) required.add(u.file);
         // Older checks know which units emitted these functions, but lack the measurements.
         if (s.format !== CHECK_FORMAT) continue;
@@ -1032,11 +1032,11 @@ export class Verifier {
    * resubmission (the batch came back because of another function).
    */
   carryOver(attempt, target) {
-    if (!target?.codeHash) return false;
+    if (!target?.codeHash || !target.effectiveHash) return false;
     const prev = this.store.all(`SELECT id, result_json, peer_skipped FROM attempts WHERE task_id = ? AND id != ? ORDER BY id DESC LIMIT 5`, attempt.task_id, attempt.id);
     for (const p of prev) {
-      const hash = p.result_json ? JSON.parse(p.result_json).feedback?.target?.codeHash : null;
-      if (hash !== target.codeHash || !this.peers?.confirmed(p.id)) continue;
+      const prior = p.result_json ? JSON.parse(p.result_json).feedback?.target : null;
+      if (prior?.codeHash !== target.codeHash || prior.effectiveHash !== target.effectiveHash || !this.peers?.confirmed(p.id)) continue;
       this.store.run(
         `INSERT OR IGNORE INTO peer_reviews (attempt_id, reviewer_id, token_id, verdict, weight, reason, agent_meta, created_at)
          SELECT ?, reviewer_id, token_id, verdict, weight, reason, agent_meta, created_at FROM peer_reviews WHERE attempt_id = ?`,
@@ -1102,7 +1102,7 @@ export class Verifier {
     // Stages 1-3: one compile for the whole batch, then every function on its own.
     // Verify fast: the submitted units (enough to judge and route every submitted function). The
     // units that only include a changed header are compiled when the batch merges.
-    const { check, rec, changedHeaders, cacheSnapshot } = await this.check(merged.files, `batch-${batch.id}`, { dependents: false, targets: attempts.map((a) => a.symbol_id) });
+    const { check, rec, symbols, changedHeaders, cacheSnapshot } = await this.check(merged.files, `batch-${batch.id}`, { dependents: false, targets: attempts.map((a) => a.symbol_id) });
     try {
       const crashes = this.store.get(`SELECT json_extract(result_json, '$.buildRetry.crashes') AS n FROM batches WHERE id = ?`, batch.id)?.n ?? 0;
       const crashed = check.units.some(compilerCrashed) && crashes < MAX_CRASH_RETRIES;
@@ -1130,6 +1130,7 @@ export class Verifier {
     }
     let failed = 0;
     let withdrawn = 0;
+    let addressOf;
     for (const a of attempts) {
       const ev = this.evaluate({ check, rec, targetId: a.symbol_id, files: merged.files, changedHeaders, outside });
       // Held but not written: no annotation for it anywhere in the submission. Not a failure; it
@@ -1144,7 +1145,7 @@ export class Verifier {
       // Code already on main, submitted again unchanged (same source, or the same compiled code as
       // main has) and not byte-identical: it does not move the function closer to the original, so
       // it is not new work and would only fill the peer review.
-      if (ev.state === 'peer_review' && this.unchangedOnMain(a.symbol_id, submitted, batch.base_commit, ev.feedback.target)) {
+      if (ev.state === 'peer_review' && this.unchangedOnMain(a.symbol_id, submitted, batch.base_commit, ev.feedback.target, addressOf ??= boundAddresses(check, symbols))) {
         this.withdraw(a, 'not changed: this code is already on main and compiles to the same code; only submissions that change a function are accepted. Submit the functions you rewrote');
         withdrawn++;
         continue;
@@ -1198,9 +1199,12 @@ export class Verifier {
    * The same source text is not enough: a function's code also changes through the helpers it
    * inlines and the types it uses, which live outside its own definition.
    */
-  unchangedOnMain(symbolId, files, baseCommit, target) {
-    const main = this.store.get('SELECT code_hash FROM func_status WHERE symbol_id = ?', symbolId);
-    if (target?.codeHash && main?.code_hash) return main.code_hash === target.codeHash;
+  unchangedOnMain(symbolId, files, baseCommit, target, addressOf) {
+    const main = this.store.get('SELECT code_hash, effective_hash FROM func_status WHERE symbol_id = ?', symbolId);
+    if (main?.effective_hash && target?.effectiveHash) return main.effective_hash === resolvedEffectiveHash(target, addressOf);
+    // A COFF byte hash alone cannot establish sameness: a different literal or
+    // external call can change only a relocation, leaving identical object bytes.
+    if (target?.codeHash && main?.code_hash && main.code_hash !== target.codeHash) return false;
     return this.unchangedFromBase(symbolId, files, baseCommit);
   }
 

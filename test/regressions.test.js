@@ -28,6 +28,16 @@ test('header-defined copies are not regressions while the header is unchanged', 
   assert.deepEqual(v.withoutHeaderCopies(found, results, files).map((r) => r.id), ['fn_00001', 'fn_00003', 'fn_00004']);
 });
 
+test('changing only a relocated operand is not a duplicate of main', t => {
+  const v = baselineFixture(t);
+  const { symbol } = v.store.ensureSymbol({ kind: 'function', versionId: 'one', addr: 0x401000, size: 8 });
+  v.store.run('INSERT INTO func_status (symbol_id,file,status,score,code_hash,effective_hash,commit_hash,updated_at) VALUES (?,?,?,?,?,?,?,0)',
+    symbol.id, v.unit, 'mismatch', 0.9, 'same opcodes', 'original linked operands', v.repo.head());
+  const unchanged = effectiveHash => v.unchangedOnMain(symbol.id, {}, v.repo.head(), { codeHash: 'same opcodes', effectiveHash }, () => null);
+  assert.equal(unchanged('different linked operands'), false);
+  assert.equal(unchanged('original linked operands'), true);
+});
+
 // A recorded status older than main (a header change merged since): main is compiled once and the
 // record brought up to date, so the submission is compared with what main builds.
 test('a stale baseline is measured again on main before it counts as a regression', async (t) => {

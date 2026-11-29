@@ -25,21 +25,31 @@ const job = process.env.JOB;
 const p = (w) => w.replace(/^Z:\\\\job/, job).replaceAll('\\\\', '/');
 const src = p(args.at(-1));
 const text = fs.readFileSync(src, 'utf8') + fs.readFileSync(job + '/src/a.h', 'utf8');
-fs.appendFileSync(process.env.CALLS, (args.includes('/P') ? 'pre' : 'compile') + '\\n');
-if (args.includes('/P')) fs.writeFileSync(p(args.find((a) => a.startsWith('/Fi')).slice(3)), 'i:' + text);
+const pre = args.includes('/P') || args.includes('/E');
+fs.appendFileSync(process.env.CALLS, (pre ? 'pre' : 'compile') + '\\n');
+if (args.includes('/E')) process.stdout.write('i:' + text);
+else if (args.includes('/P')) fs.writeFileSync(p(args.find((a) => a.startsWith('/Fi')).slice(3)), 'i:' + text);
 else {
-  fs.writeFileSync(p(args.find((a) => a.startsWith('/Fo')).slice(3)), 'obj:' + text);
+  const kit = process.env.SELECTED_CL ? process.env.SELECTED_CL + '\\n' + process.env.INCLUDE + '\\n' : '';
+  fs.writeFileSync(p(args.find((a) => a.startsWith('/Fo')).slice(3)), 'obj:' + kit + text);
   fs.writeFileSync(p(args.find((a) => a.startsWith('/Fa')).slice(3)), 'cod:' + text);
   console.log('Note: including file: Z:\\\\job\\\\src\\\\a.h');
 }
 `);
   const calls = path.join(root, 'calls');
   const images = path.join(root, 'images');
+  const wine = path.join(root, 'wine');
+  fs.writeFileSync(wine, `#!/bin/sh
+export SELECTED_CL="$1"
+shift
+exec ${JSON.stringify(process.execPath)} ${JSON.stringify(cl)} "$@"
+`, { mode: 0o755 });
   const docker = path.join(root, 'docker');
   fs.writeFileSync(docker, `#!/bin/sh
 if [ "$1" = image ]; then echo ${IMAGE_ID}; exit 0; fi
 for a; do img=$a; case "$a" in sha256:*|stub) echo "$a" >> ${JSON.stringify(images)};; esac; done
 job=$(printf '%s\\n' "$@" | sed -n 's/^\\(.*\\):\\/job:rw$/\\1/p')
+export JOB="$job" CALLS=${JSON.stringify(calls)}
 for s in "$job"/out/*.sh; do
   sed -e 's#^\\. /opt/td/env.sh##' -e "s#/job/#$job/#g" -e "s#^td_cl #JOB=$job CALLS=${calls} ${JSON.stringify(process.execPath)} ${cl} #" -e "s# td_cl # JOB=$job CALLS=${calls} ${JSON.stringify(process.execPath)} ${cl} #g" "$s" > "$s.run"
   sh "$s.run"
@@ -50,7 +60,12 @@ done
   const count = () => (fs.existsSync(calls) ? fs.readFileSync(calls, 'utf8').split('\n').filter(Boolean).length : 0);
   const started = () => (fs.existsSync(images) ? fs.readFileSync(images, 'utf8').split('\n').filter(Boolean) : []);
   const cache = { dir: path.join(root, 'cache'), capMb: 100 };
-  const build = async (name, { pre = true } = {}) => {
+  const build = async (name, { pre = true, compiler, preprocessToStdout = true } = {}) => {
+    if (compiler) {
+      project.compile = { shapes: [['/c']], units: { 'src/u.cpp': 0 }, shapeToolchains: { 0: 'legacy' },
+        toolchains: { legacy: { compiler, preprocessToStdout, env: { INCLUDE: '${TC}\\VC\\include' } } } };
+      runners.legacy = { ...runners.stub, toolchainRoot: 'Z:\\legacy kit', wine, env: { INCLUDE: 'not the selected profile' } };
+    }
     const jobDir = path.join(root, name);
     prepareJobDir({ repoDir: repo, jobDir, project });
     const [r] = await compileUnits({ jobDir, units: ['src/u.cpp'], project, runners, cache, preprocess: () => pre });
@@ -83,4 +98,29 @@ test('docker runner: a unit compiled from the same inputs is not compiled again;
   fs.writeFileSync(path.join(repo, 'src', 'b.h'), 'new\n');
   const fourth = await build('job4');
   assert.notEqual(fourth.cached, true, 'a file added to the tree can change include resolution');
+});
+
+test('Docker selects the named executable and keys cache by compiler within one image', { skip: process.platform === 'win32' }, async (t) => {
+  const { build, count, started } = fixture(t);
+  const legacy = { compiler: '${TC}/VC/bin/cl.exe' };
+  const first = await build('legacy1', legacy);
+  assert.equal(first.ok, true, first.log);
+  assert.match(fs.readFileSync(first.obj, 'utf8'), /^obj:Z:\\legacy kit\\VC\\bin\\cl\.exe\nZ:\\legacy kit\\VC\\include\n/);
+  assert.equal(fs.readFileSync(first.pre, 'utf8'), 'i:unit\nheader 1\n');
+  assert.equal((await build('legacy2', legacy)).cached, true);
+  assert.equal(count(), 2);
+
+  const second = await build('legacy3', { compiler: '${TC}/VC/bin/other-cl.exe' });
+  assert.equal(second.ok, true, second.log);
+  assert.notEqual(second.cached, true);
+  assert.match(fs.readFileSync(second.obj, 'utf8'), /bin\\other-cl\.exe/);
+  assert.match(fs.readFileSync(second.pre, 'utf8'), /^i:unit/);
+  assert.equal(count(), 4);
+  assert.deepEqual(started(), [IMAGE_ID, IMAGE_ID]);
+
+  const modern = await build('modern-preprocess', { ...legacy, preprocessToStdout: false });
+  assert.equal(modern.ok, true, modern.log);
+  assert.notEqual(modern.cached, true, 'changing just the preprocess mode also changes the cache key');
+  assert.equal(fs.readFileSync(modern.pre, 'utf8'), 'i:unit\nheader 1\n');
+  assert.equal(count(), 6);
 });
