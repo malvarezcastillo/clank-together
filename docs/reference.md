@@ -118,7 +118,14 @@ td-server symbols import functions.csv          # one stable ID per function, ta
 td-server symbols units units.csv               # optional: start,end,src/file.cpp
 td-server user add alice --role reviewer
 # build the compiler image (see toolchain/msvc2010/Dockerfile), pin clSha256 in data/toolchain.lock.json
+td-server toolchain pack                        # the compiler package td toolchain install downloads
+td-server toolchain pack --name ragnarok-vc90 --from /opt/kits/vc90   # each extra compiler
 ```
+
+`td toolchain install` downloads the default package and one per extra compiler the project's
+compile.json `shapeToolchains` names, and makes each a runner of that name; other runners in the
+workspace stay. An extra package comes from the runner of that name in `server.json` (its image), or
+from a kit folder (`--from`); a name without a package is reported to the contributor as missing.
 
 Ghidra's Function ID marks functions as library code by code shape alone, so small game functions
 get CRT/STL names and no task. After `td-server originals import`, run `td-server symbols reclassify`

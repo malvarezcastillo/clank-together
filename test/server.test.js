@@ -1923,6 +1923,38 @@ test('the server does not compile checks unless remoteChecks is on', async () =>
   ctx.config.remoteChecks = true;
 });
 
+test('compiler packages: the default one and each extra toolchain the project compiles units with', async () => {
+  const user = await activeUser('tcuser');
+  const project = ctx.project;
+  const saved = project.compile;
+  project.compile = { ...(saved ?? {}), compiler: '${TC}/cl.exe', shapeToolchains: { 13: 'kit-vc90' }, toolchains: { 'kit-vc90': { compiler: '${TC}/VC/bin/cl.exe' } } };
+  const put = (dir, bytes) => {
+    fs.mkdirSync(dir, { recursive: true });
+    fs.writeFileSync(path.join(dir, 'toolchain.tar.gz'), bytes);
+    fs.writeFileSync(path.join(dir, 'toolchain.json'), JSON.stringify({ sha256: 'x'.repeat(64), size: bytes.length, root: 'toolchain' }));
+  };
+  const root = path.join(dataDir, 'toolchain');
+  try {
+    put(root, 'default');
+    let r = await call('GET', '/api/toolchain', null, user);
+    assert.deepEqual(r.body.extra, [], 'an extra package not packed yet is not offered');
+    put(path.join(root, 'kit-vc90'), 'vc90');
+    r = await call('GET', '/api/toolchain', null, user);
+    assert.equal(r.body.compiler, '${TC}/cl.exe');
+    assert.deepEqual(r.body.extra.map((e) => [e.name, e.compiler]), [['kit-vc90', '${TC}/VC/bin/cl.exe']]);
+    const download = async (query) => {
+      const res = await fetch(`${base}/api/toolchain/download${query}`, { headers: { authorization: `Bearer ${user}` } });
+      return [res.status, await res.text()];
+    };
+    assert.deepEqual(await download(''), [200, 'default']);
+    assert.deepEqual(await download('?name=kit-vc90'), [200, 'vc90']);
+    assert.equal((await download('?name=..%2F..%2Fserver.json'))[0], 404, 'only toolchains the project names');
+  } finally {
+    project.compile = saved;
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
 test('credits: merged work and agreeing reviews pay once; games book bet and payout', async () => {
   await activeUser('crauthor');
   await activeUser('crpeer');

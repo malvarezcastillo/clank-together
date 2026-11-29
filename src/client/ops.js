@@ -62,7 +62,7 @@ export async function setup({ server, dir, token, exe, runner, vc, sdk, image, t
   log(`target verified: sha256 ${info.version.sha256}`);
 
   const lock = loadToolchainLock(abs)[info.toolchain] ?? {};
-  ws.config.runners = { [info.toolchain]: runnerConfig({ runner, vc, sdk, image: image ?? (runner === 'docker' ? lock.image : undefined), toolchain, project: ws.project }) };
+  ws.config.runners = { ...ws.config.runners, [info.toolchain]: runnerConfig({ runner, vc, sdk, image: image ?? (runner === 'docker' ? lock.image : undefined), toolchain, project: ws.project }) };
   ws.save();
   await refreshSymbols(ws, info.version.id);
   ws.config.envDigest = await computeEnvDigest(ws, info.toolchain);
@@ -80,14 +80,15 @@ function ensureIgnored(ws) {
   if (!cur.split(/\r?\n/).includes('.td/')) fs.appendFileSync(gi, `${cur.endsWith('\n') || !cur ? '' : '\n'}.td/\n`);
 }
 
-function runnerConfig({ runner, vc, sdk, image, toolchain, project }) {
+function runnerConfig({ runner, vc, sdk, image, toolchain, project, compiler = project.compile?.compiler }) {
   // --toolchain: a toolchain root laid out like the project's compile commands expect (${TC});
-  // the compiler path and include environment come from config/compile.json.
+  // the compiler path and include environment come from config/compile.json (`compiler`: an extra
+  // toolchain's own, from compile.json toolchains).
   if (toolchain) {
-    if (!project.compile?.compiler) throw new Error('this project has no compile.json compiler entry; use --vc instead of --toolchain');
+    if (!compiler) throw new Error('this project has no compile.json compiler entry; use --vc instead of --toolchain');
     const type = runner ?? (os.platform() === 'win32' ? 'native' : 'wine');
     const root = type === 'wine' ? 'Z:' + path.posix.resolve(toolchain).replace(/\//g, '\\') : path.win32.resolve(toolchain);
-    const clPath = project.compile.compiler.replaceAll('${TC}', type === 'wine' ? path.posix.resolve(toolchain) : root).replace(type === 'wine' ? /\\/g : /\//g, type === 'wine' ? '/' : '\\');
+    const clPath = compiler.replaceAll('${TC}', type === 'wine' ? path.posix.resolve(toolchain) : root).replace(type === 'wine' ? /\\/g : /\//g, type === 'wine' ? '/' : '\\');
     if (!fs.existsSync(clPath)) throw new Error(`compiler not found at ${clPath}`);
     const jobs = Math.max(1, os.cpus().length - 2);
     if (type === 'wine') return { type, clPath, wine: 'wine', toolchainRoot: root, jobs, env: { WINEDEBUG: '-all' } };
@@ -471,8 +472,10 @@ export function releaseRegion(ws, { kind = 'unit', key }) {
 }
 
 /**
- * Downloads the compiler package from the server (approved accounts only), unpacks it into
- * ~/.clank/toolchains/<hash> (shared by every workspace) and points this workspace at it.
+ * Downloads the compiler packages from the server (approved accounts only): the project's default
+ * toolchain and every extra one the project compiles some units with (compile.json
+ * shapeToolchains). Each is unpacked into ~/.clank/toolchains/<hash> (shared by every workspace)
+ * and becomes this workspace's runner of that name; other runners stay as they are.
  */
 export async function toolchainInstall(ws, { log = console.log } = {}) {
   const meta = await api(ws).get('/api/toolchain');
@@ -486,33 +489,54 @@ export async function toolchainInstall(ws, { log = console.log } = {}) {
         : `the compiler is an x86 Windows program: on ${process.arch} it needs x86 wine under emulation (box64 + wine, or an x86-64 container: docker run --platform linux/amd64), then run td toolchain install again`);
     }
   }
-  const base = path.join(os.homedir(), '.clank', 'toolchains', meta.sha256.slice(0, 16));
+  const packages = [{ ...meta, name: ws.project.toolchain, compiler: ws.project.compile?.compiler }];
+  for (const extra of meta.extra ?? []) {
+    packages.push({ ...extra, compiler: ws.project.compile?.toolchains?.[extra.name]?.compiler });
+  }
+  const missing = Object.values(ws.project.compile?.shapeToolchains ?? {}).filter((name) => !packages.some((p) => p.name === name));
+  const lock = loadToolchainLock(ws.dir);
+  const installed = {};
+  for (const pkg of packages) {
+    const root = await fetchToolchain(ws, pkg, log);
+    ws.config.runners = { ...ws.config.runners, [pkg.name]: runnerConfig({ toolchain: root, project: ws.project, compiler: pkg.compiler }) };
+    const clSha256 = sha256File(ws.config.runners[pkg.name].clPath);
+    installed[pkg.name] = { root, matchesLock: !lock[pkg.name]?.clSha256 || lock[pkg.name].clSha256 === clSha256 };
+  }
+  ws.config.envDigest = await computeEnvDigest(ws, ws.project.toolchain);
+  ws.save();
+  writeEditorCompileDb(ws);
+  const pinned = lock[ws.project.toolchain]?.clSha256;
+  return {
+    installed: installed[ws.project.toolchain].root,
+    toolchains: installed,
+    runner: ws.config.runners[ws.project.toolchain].type,
+    clSha256: ws.config.envDigest,
+    matchesServer: !pinned || pinned === ws.config.envDigest,
+    ...(missing.length ? { missing: [...new Set(missing)] } : {}),
+    note: missing.length
+      ? `the server has no package for ${[...new Set(missing)].join(', ')}: units built with it cannot be checked here; ask a maintainer`
+      : 'td_check now compiles on this machine. Check your whole region (and td_check includers: true after header changes) before td_submit.',
+  };
+}
+
+/** One package (`pkg` from /api/toolchain), downloaded and unpacked once per hash; its root folder. */
+async function fetchToolchain(ws, pkg, log) {
+  const base = path.join(os.homedir(), '.clank', 'toolchains', pkg.sha256.slice(0, 16));
   const done = path.join(base, '.complete');
   if (!fs.existsSync(done)) {
     fs.mkdirSync(base, { recursive: true });
     const archive = path.join(base, 'toolchain.tar.gz');
-    if (!fs.existsSync(archive) || sha256File(archive) !== meta.sha256) {
-      log('downloading the compiler package (' + (meta.size / 1048576).toFixed(0) + ' MB)');
-      await api(ws).download(ws.config.server + '/api/toolchain/download', archive, meta.sha256);
+    if (!fs.existsSync(archive) || sha256File(archive) !== pkg.sha256) {
+      log(`downloading the ${pkg.name} compiler package (${(pkg.size / 1048576).toFixed(0)} MB)`);
+      const query = pkg.name === ws.project.toolchain ? '' : `?name=${encodeURIComponent(pkg.name)}`;
+      await api(ws).download(`${ws.config.server}/api/toolchain/download${query}`, archive, pkg.sha256);
     }
     log('unpacking');
     const n = await extractTarGz(archive, base);
     fs.rmSync(archive, { force: true });
-    fs.writeFileSync(done, JSON.stringify({ files: n, sha256: meta.sha256, at: new Date().toISOString() }));
+    fs.writeFileSync(done, JSON.stringify({ files: n, sha256: pkg.sha256, at: new Date().toISOString() }));
   }
-  const root = path.join(base, meta.root ?? 'toolchain');
-  ws.config.runners = { [ws.project.toolchain]: runnerConfig({ toolchain: root, project: ws.project }) };
-  ws.config.envDigest = await computeEnvDigest(ws, ws.project.toolchain);
-  ws.save();
-  writeEditorCompileDb(ws);
-  const pinned = loadToolchainLock(ws.dir)[ws.project.toolchain]?.clSha256;
-  return {
-    installed: root,
-    runner: ws.config.runners[ws.project.toolchain].type,
-    clSha256: ws.config.envDigest,
-    matchesServer: !pinned || pinned === ws.config.envDigest,
-    note: 'td_check now compiles on this machine. Check your whole region (and td_check includers: true after header changes) before td_submit.',
-  };
+  return path.join(base, pkg.root ?? 'toolchain');
 }
 
 

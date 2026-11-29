@@ -93,3 +93,64 @@ export async function extractTarGz(file, dest) {
   if (entry) throw new Error('truncated tar archive');
   return files;
 }
+
+/**
+ * Writes the files under `dir` to `file` as a .tar.gz, each named `<prefix>/<path inside dir>` (a
+ * pax path record when the name is too long for the header); returns the number of files. Only
+ * regular files: what extractTarGz needs to rebuild the folder.
+ */
+export async function writeTarGz(dir, file, prefix) {
+  const { pipeline } = await import('node:stream/promises');
+  const header = (name, size, type) => {
+    const h = Buffer.alloc(512);
+    h.write(name.slice(0, 100), 0);
+    h.write('0000644\0', 100);
+    h.write('0000000\0', 108);
+    h.write('0000000\0', 116);
+    h.write(size.toString(8).padStart(11, '0') + '\0', 124);
+    h.write('00000000000\0', 136);
+    h[156] = type.charCodeAt(0);
+    h.write('ustar\0', 257);
+    h.write('00', 263);
+    h.fill(' ', 148, 156);
+    let sum = 0;
+    for (const b of h) sum += b;
+    h.write(sum.toString(8).padStart(6, '0') + '\0 ', 148);
+    return h;
+  };
+  const padding = (size) => Buffer.alloc((512 - (size % 512)) % 512);
+  const paxRecord = (key, value) => {
+    const body = ` ${key}=${value}\n`;
+    let length = Buffer.byteLength(body) + 1;
+    while (String(length).length + Buffer.byteLength(body) !== length) length = String(length).length + Buffer.byteLength(body);
+    return Buffer.from(`${length}${body}`);
+  };
+  let files = 0;
+  async function* blocks() {
+    const pending = [''];
+    while (pending.length) {
+      const relative = pending.pop();
+      for (const entry of fs.readdirSync(path.join(dir, relative), { withFileTypes: true }).sort((a, b) => (a.name < b.name ? 1 : -1))) {
+        const inside = relative ? `${relative}/${entry.name}` : entry.name;
+        if (entry.isDirectory()) pending.push(inside);
+        else if (entry.isFile()) {
+          const name = `${prefix}/${inside}`;
+          const bytes = fs.readFileSync(path.join(dir, inside));
+          if (Buffer.byteLength(name) > 100) {
+            const pax = paxRecord('path', name);
+            yield header('PaxHeader', pax.length, 'x');
+            yield pax;
+            yield padding(pax.length);
+          }
+          yield header(name, bytes.length, '0');
+          yield bytes;
+          yield padding(bytes.length);
+          files++;
+        }
+      }
+    }
+    yield Buffer.alloc(1024);
+  }
+  await pipeline(blocks, zlib.createGzip({ level: 9 }), fs.createWriteStream(file));
+  return files;
+}

@@ -4,7 +4,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import zlib from 'node:zlib';
-import { extractTarGz } from '../src/shared/tar.js';
+import { extractTarGz, writeTarGz } from '../src/shared/tar.js';
 
 function header(name, size, type = '0') {
   const h = Buffer.alloc(512);
@@ -44,5 +44,20 @@ test('extracts files, GNU long names and pax paths; refuses paths outside the ta
   const evil = path.join(dir, 'evil.tar.gz');
   fs.writeFileSync(evil, zlib.gzipSync(Buffer.concat([header('../escape.txt', 1), pad(Buffer.from('x')), Buffer.alloc(1024)])));
   await assert.rejects(extractTarGz(evil, path.join(dir, 'out2')), /outside the target/);
+  fs.rmSync(dir, { recursive: true, force: true });
+});
+
+test('writeTarGz: a folder round-trips under the prefix, long names included', async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'tarw-'));
+  const long = `VC/${'very long folder name/'.repeat(6)}cl.exe`;
+  const files = { 'VC/bin/cl.exe': 'vc9', 'WinSDK/Include/windows.h': '', [long]: 'deep' };
+  for (const [name, text] of Object.entries(files)) {
+    fs.mkdirSync(path.join(dir, 'kit', path.dirname(name)), { recursive: true });
+    fs.writeFileSync(path.join(dir, 'kit', name), text);
+  }
+  const archive = path.join(dir, 'kit.tar.gz');
+  assert.equal(await writeTarGz(path.join(dir, 'kit'), archive, 'toolchain'), 3);
+  assert.equal(await extractTarGz(archive, path.join(dir, 'out')), 3);
+  for (const [name, text] of Object.entries(files)) assert.equal(fs.readFileSync(path.join(dir, 'out/toolchain', name), 'utf8'), text, name);
   fs.rmSync(dir, { recursive: true, force: true });
 });

@@ -926,21 +926,36 @@ export function createApp(ctx) {
     return ctx.regions.release(user, { kind: body.kind ?? 'unit', key: String(body.key ?? '') });
   });
 
-  // --- the compiler for local checks: only for approved accounts (the Microsoft files are not for
-  // the public). The maintainer puts it at <data>/toolchain/toolchain.tar.gz (td-server toolchain).
+  // --- the compilers for local checks: only for approved accounts (the Microsoft files are not for
+  // the public). The maintainer puts the default one at <data>/toolchain/toolchain.tar.gz and each
+  // extra one a project's compile.json shapeToolchains names at <data>/toolchain/<name>/toolchain.tar.gz
+  // (td-server toolchain pack [--name N]).
 
-  const toolchainFile = () => path.join(config.dataDir, 'toolchain', 'toolchain.tar.gz');
+  const toolchainDir = (name) => (name && name !== project.toolchain ? path.join(config.dataDir, 'toolchain', name) : path.join(config.dataDir, 'toolchain'));
+  const packageMeta = (name) => {
+    const dir = toolchainDir(name);
+    if (!fs.existsSync(path.join(dir, 'toolchain.tar.gz'))) return null;
+    return JSON.parse(fs.readFileSync(path.join(dir, 'toolchain.json'), 'utf8'));
+  };
+  const extraToolchains = () => [...new Set(Object.values(project.compile?.shapeToolchains ?? {}))].filter((name) => name !== project.toolchain);
   router.on('GET', '/api/toolchain', ({ req }) => {
     auth(req);
-    const f = toolchainFile();
-    if (!fs.existsSync(f)) return { available: false, note: 'no compiler package on this server yet; ask a maintainer' };
-    const meta = JSON.parse(fs.readFileSync(path.join(path.dirname(f), 'toolchain.json'), 'utf8'));
-    return { available: true, ...meta, toolchain: project.toolchain, compiler: project.compile?.compiler ?? null };
+    const meta = packageMeta(null);
+    if (!meta) return { available: false, note: 'no compiler package on this server yet; ask a maintainer' };
+    const extra = extraToolchains()
+      .map((name) => {
+        const extraMeta = packageMeta(name);
+        return extraMeta && { ...extraMeta, name, compiler: project.compile?.toolchains?.[name]?.compiler ?? null };
+      })
+      .filter(Boolean);
+    return { available: true, ...meta, toolchain: project.toolchain, compiler: project.compile?.compiler ?? null, extra };
   });
-  router.on('GET', '/api/toolchain/download', ({ req, res }) => {
+  router.on('GET', '/api/toolchain/download', ({ req, res, query }) => {
     auth(req);
-    const f = toolchainFile();
-    if (!fs.existsSync(f)) throw new HttpError(404, 'no compiler package on this server yet');
+    const name = query.get('name');
+    if (name && name !== project.toolchain && !extraToolchains().includes(name)) throw new HttpError(404, `no toolchain ${name} in this project`);
+    const f = path.join(toolchainDir(name), 'toolchain.tar.gz');
+    if (!fs.existsSync(f)) throw new HttpError(404, `no ${name ?? 'compiler'} package on this server yet`);
     res.writeHead(200, { 'content-type': 'application/gzip', 'content-length': fs.statSync(f).size, 'content-disposition': 'attachment; filename="toolchain.tar.gz"', 'cache-control': 'private, no-store' });
     fs.createReadStream(f).pipe(res);
   });

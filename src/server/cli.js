@@ -61,42 +61,55 @@ Usage: td-server <command> [options]   (all commands accept --data <dir>, defaul
   maintenance delete-orphan-header <path> --admin NAME --reason TEXT
        --expected-head HASH --expected-blob HASH --backup-dir DIR --worker-stopped
                                          delete one unreferenced declaration-only header offline
-  toolchain pack [--image I]             package the compiler from the compile image for td toolchain
-                                         install (downloads: approved accounts only)
+  toolchain pack [--image I] [--name N] [--from DIR]
+                                         package a compiler for td toolchain install (downloads:
+                                         approved accounts only): /opt/toolchain of the compile image,
+                                         or the kit folder DIR. --name: an extra toolchain the project's
+                                         compile.json shapeToolchains names (default: the project's)
 `;
 
 /**
- * The compiler package contributors download (td toolchain install): /opt/toolchain of the compile
- * image, as toolchain.tar.gz with its hash, next to the data. Needs docker (run it as root or as a
- * member of the docker group).
+ * A compiler package contributors download (td toolchain install), as toolchain.tar.gz with its
+ * hash, next to the data: the default one in <data>/toolchain, an extra one (`name`) in
+ * <data>/toolchain/<name>. Its files come from /opt/toolchain of a compile image (needs docker: run
+ * it as root or as a member of the docker group), or from the kit folder `from`; either way they
+ * unpack under `toolchain/`.
  */
-async function packToolchain(dataDir, image) {
+async function packToolchain(dataDir, { image, name, from }) {
   const { spawn } = await import('node:child_process');
   const zlib = await import('node:zlib');
   const { pipeline } = await import('node:stream/promises');
   const config = JSON.parse(fs.readFileSync(path.join(dataDir, 'server.json'), 'utf8'));
-  const runner = Object.values(config.runners ?? {}).find((r) => r.type === 'docker');
-  image ??= runner?.image;
-  if (!image) throw new Error('no docker image: pass --image');
-  const out = path.join(dataDir, 'toolchain');
+  if (name && !/^[A-Za-z0-9][A-Za-z0-9_.-]*$/.test(name)) throw new Error(`invalid toolchain name: ${name}`);
+  const out = name ? path.join(dataDir, 'toolchain', name) : path.join(dataDir, 'toolchain');
   fs.mkdirSync(out, { recursive: true });
-  const id = execFileSync('docker', ['create', image], { encoding: 'utf8' }).trim();
   const tmp = path.join(out, 'toolchain.tar.gz.part');
-  try {
-    const cp = spawn('docker', ['cp', `${id}:/opt/toolchain`, '-'], { stdio: ['ignore', 'pipe', 'inherit'] });
-    const done = new Promise((resolve, reject) => cp.on('close', (code) => (code === 0 ? resolve() : reject(new Error(`docker cp exited with ${code}`)))));
-    await pipeline(cp.stdout, zlib.createGzip({ level: 9 }), fs.createWriteStream(tmp));
-    await done;
-  } finally {
-    execFileSync('docker', ['rm', id], { stdio: 'ignore' });
+  if (from) {
+    const kit = path.resolve(from);
+    if (!fs.statSync(kit).isDirectory()) throw new Error(`not a folder: ${kit}`);
+    // The folder's contents under toolchain/, as the image's /opt/toolchain unpacks.
+    const { writeTarGz } = await import('../shared/tar.js');
+    await writeTarGz(kit, tmp, 'toolchain');
+  } else {
+    image ??= (name ? config.runners?.[name] : Object.values(config.runners ?? {}).find((r) => r.type === 'docker'))?.image;
+    if (!image) throw new Error(`no docker image${name ? ` for ${name}` : ''}: pass --image or --from`);
+    const id = execFileSync('docker', ['create', image], { encoding: 'utf8' }).trim();
+    try {
+      const cp = spawn('docker', ['cp', `${id}:/opt/toolchain`, '-'], { stdio: ['ignore', 'pipe', 'inherit'] });
+      const done = new Promise((resolve, reject) => cp.on('close', (code) => (code === 0 ? resolve() : reject(new Error(`docker cp exited with ${code}`)))));
+      await pipeline(cp.stdout, zlib.createGzip({ level: 9 }), fs.createWriteStream(tmp));
+      await done;
+    } finally {
+      execFileSync('docker', ['rm', id], { stdio: 'ignore' });
+    }
   }
   const hash = crypto.createHash('sha256');
   for await (const c of fs.createReadStream(tmp)) hash.update(c);
   const sha256 = hash.digest('hex');
   fs.renameSync(tmp, path.join(out, 'toolchain.tar.gz'));
-  const meta = { sha256, size: fs.statSync(path.join(out, 'toolchain.tar.gz')).size, root: 'toolchain', image, packedAt: new Date().toISOString() };
+  const meta = { sha256, size: fs.statSync(path.join(out, 'toolchain.tar.gz')).size, root: 'toolchain', ...(from ? {} : { image }), packedAt: new Date().toISOString() };
   fs.writeFileSync(path.join(out, 'toolchain.json'), JSON.stringify(meta, null, 2) + '\n');
-  console.log(`toolchain package: ${(meta.size / 1048576).toFixed(0)} MB, sha256 ${sha256}`);
+  console.log(`${name ?? 'toolchain'} package: ${(meta.size / 1048576).toFixed(0)} MB, sha256 ${sha256}`);
 }
 
 function parseCsv(file) {
@@ -126,6 +139,7 @@ async function main() {
       hours: { type: 'string', default: '24' },
       image: { type: 'string' },
       admin: { type: 'string' },
+      name: { type: 'string' },
       reason: { type: 'string' },
       'expected-head': { type: 'string' },
       'expected-blob': { type: 'string' },
@@ -141,7 +155,7 @@ async function main() {
   if (!cmd || values.help) return console.log(HELP);
 
   if (cmd === 'init') return init(dataDir);
-  if (cmd === 'toolchain' && sub === 'pack') return packToolchain(dataDir, values.image);
+  if (cmd === 'toolchain' && sub === 'pack') return packToolchain(dataDir, { image: values.image, name: values.name, from: values.from });
   if (cmd === 'start') return startServer(dataDir, { role: sub ?? 'all' });
 
   if (cmd === 'stats') {
