@@ -147,7 +147,9 @@ function lineOf(text, index) {
 }
 
 /** Checks one file's contents. Also used on preprocessed output. */
-export function lintSource(file, text, { allowedPragmas = DEFAULT_PRAGMAS, maxInitializerNumbers = DEFAULT_LIMITS.maxInitializerNumbers } = {}) {
+// knownInitializers: number lists already on main (initializerKey); a table the file already had is
+// not new data, so only tables a submission adds or changes count against the limit.
+export function lintSource(file, text, { allowedPragmas = DEFAULT_PRAGMAS, maxInitializerNumbers = DEFAULT_LIMITS.maxInitializerNumbers, knownInitializers = null } = {}) {
   const errors = [];
   const code = stripCommentsAndStrings(text);
 
@@ -187,11 +189,22 @@ export function lintSource(file, text, { allowedPragmas = DEFAULT_PRAGMAS, maxIn
   const initRe = /=\s*\{([^{}]*)\}/g;
   while ((m = initRe.exec(code))) {
     const numbers = m[1].match(/\b(0x[0-9a-fA-F]+|\d+)\b/g);
-    if (numbers && numbers.length > maxInitializerNumbers) {
+    if (numbers && numbers.length > maxInitializerNumbers && !knownInitializers?.has(numbers.join(','))) {
       errors.push({ file, line: lineOf(code, m.index), message: `initializer with ${numbers.length} numeric values exceeds the limit of ${maxInitializerNumbers}; large tables need maintainer approval` });
     }
   }
   return errors;
+}
+
+/** The number lists of every brace initializer in `text` (each joined with commas), or null. */
+export function initializerKeys(text) {
+  if (typeof text !== 'string') return null;
+  const keys = new Set();
+  for (const m of stripCommentsAndStrings(text).matchAll(/=\s*\{([^{}]*)\}/g)) {
+    const numbers = m[1].match(/\b(0x[0-9a-fA-F]+|\d+)\b/g);
+    if (numbers) keys.add(numbers.join(','));
+  }
+  return keys;
 }
 
 /**
@@ -305,7 +318,8 @@ export function lintSubmission(files, { allowedPaths, limits = {}, allowedPragma
     const base = baseSize(n) ?? (moved.has(n) ? baseSize(moved.get(n)) : null) ?? 0;
     total += Math.max(0, bytes - base);
     if (content.includes('\0')) errors.push({ file: n, message: 'file contains NUL bytes' });
-    errors.push(...lintSource(n, content, { allowedPragmas, maxInitializerNumbers: L.maxInitializerNumbers }));
+    const known = baseText ? initializerKeys(baseText(n) ?? (moved.has(n) ? baseText(moved.get(n)) : null)) : null;
+    errors.push(...lintSource(n, content, { allowedPragmas, maxInitializerNumbers: L.maxInitializerNumbers, knownInitializers: known }));
     errors.push(...externTemplateErrors(n, content, unitPrelude, baseText));
   }
   if (total > L.maxTotalBytes) errors.push({ file: null, message: `submission too large (${total} bytes beyond what main holds)` });

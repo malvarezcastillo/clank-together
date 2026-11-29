@@ -171,3 +171,14 @@ test('paths that differ from main or each other only by letter case are rejected
   assert.equal(twins.length, 1);
   assert.match(twins[0].message, /in the same submission/);
 });
+
+test('a large table main already holds does not block editing other code in the file', () => {
+  const table = `static const unsigned t[300] = { ${Array.from({ length: 300 }, (_, i) => i).join(', ')} };`;
+  const base = `${table}\nint f() { return 1; }\n`;
+  const big = (errs) => errs.some((e) => /initializer with/.test(e.message));
+  const opts = { allowedPaths: ['src/**'], baseText: () => base };
+  assert.ok(!big(lintSubmission({ 'src/a.cpp': base.replace('return 1', 'return 2') }, opts)), 'unchanged table passes');
+  assert.ok(big(lintSubmission({ 'src/a.cpp': base.replace('299 }', '299, 7 }') }, opts)), 'a changed table is checked');
+  assert.ok(big(lintSubmission({ 'src/a.cpp': base + table.replace('t[300]', 'u[300]').replace('0, 1,', '9, 1,') }, opts)), 'a new table is checked');
+  assert.ok(big(lintSubmission({ 'src/b.cpp': base }, { ...opts, baseText: () => null })), 'a new file is checked');
+});
