@@ -211,13 +211,16 @@ function collect(jobDir, file, log, { completed, timedOut, wantPre }) {
  * Paths outside the job directory (compiler and SDK headers) are left out.
  */
 export function projectIncludes(log, jobDir) {
-  const roots = ['z:\\job\\', path.resolve(jobDir).toLowerCase() + path.sep, 'z:' + path.resolve(jobDir).toLowerCase().replace(/\//g, '\\') + '\\'];
+  // cl prints the path as given on the command line joined with its own backslashes, so one path
+  // may mix separators (Z:\job/src\WoW/x.h); compare with forward slashes only.
+  const slash = (s) => s.replace(/\\/g, '/').toLowerCase();
+  const roots = ['z:/job/', slash(path.resolve(jobDir)) + '/', 'z:' + slash(path.resolve(jobDir)) + '/'];
   const out = new Set();
   for (const m of (log ?? '').matchAll(/Note: including file:\s*(.+?)\s*$/gm)) {
-    const p = m[1].trim();
+    const p = m[1].trim().replace(/\\/g, '/');
     const lower = p.toLowerCase();
     const root = roots.find((r) => lower.startsWith(r));
-    if (root) out.add(p.slice(root.length).replace(/\\/g, '/'));
+    if (root) out.add(p.slice(root.length));
   }
   return [...out];
 }

@@ -23,7 +23,8 @@ import os from 'node:os';
 import path from 'node:path';
 import crypto from 'node:crypto';
 
-const VERSION = 2;
+// 3: entries before it could miss headers reached through a mixed-separator path (projectIncludes).
+const VERSION = 3;
 const MAX_ENTRIES_PER_MANIFEST = 8;
 const PRUNE_EVERY_MS = 60 * 60_000;
 
