@@ -210,7 +210,7 @@ export function compareObject({ obj, listing, file, annotations, symbols, nameIn
         folded.push({ ...base, status: sym?.addr == null ? STATUS.NO_ADDRESS : STATUS.MISSING, score: 0 });
         continue;
       }
-      const r = compareFunction({ fn: withLocalNames(fn), addr: sym.addr, origSize: sym.size, pe, resolve, symbols, proc: procsBySymbol.get(symbol), literalOf: (s) => obj.literal(s), eh });
+      const r = compareFunction({ fn: withLocalNames(fn), addr: sym.addr, origSize: sym.size, pe, resolve, symbols, proc: procsBySymbol.get(symbol), literalOf: (s) => obj.literal(s), eh, sizeAt });
       folded.push({ ...base, addr: sym.addr, status: r.status, score: r.score, size: r.size });
       continue;
     }
@@ -223,7 +223,7 @@ export function compareObject({ obj, listing, file, annotations, symbols, nameIn
       continue;
     }
     const proc = procsBySymbol.get(symbol);
-    const r = compareFunction({ fn: withLocalNames(fn), addr: sym.addr, origSize: sym.size, pe, resolve, symbols, proc, literalOf: (s) => obj.literal(s), eh });
+    const r = compareFunction({ fn: withLocalNames(fn), addr: sym.addr, origSize: sym.size, pe, resolve, symbols, proc, literalOf: (s) => obj.literal(s), eh, sizeAt });
     inferred.push(...r.inferred);
     delete r.inferred;
     const deletingDestructor = /^\?\?1/.test(symbol) && isDeletingDestructor(pe, sym.addr, sym.size);
@@ -324,7 +324,7 @@ function literalKey(bytes, name) {
 }
 
 /** Compares one compiled function with the original bytes at `addr`. */
-export function compareFunction({ fn, addr, origSize, pe, resolve, symbols, proc, literalOf, eh }) {
+export function compareFunction({ fn, addr, origSize, pe, resolve, symbols, proc, literalOf, eh, sizeAt = null }) {
   const ours = fn.bytes;
   const compareLen = Math.max(ours.length, origSize || 0);
   const orig = pe.read(addr, compareLen);
@@ -441,7 +441,7 @@ export function compareFunction({ fn, addr, origSize, pe, resolve, symbols, proc
         orig[r.offset - 1] === ours[r.offset - 1] && pe.isCode(actual) && pe.isCode(target.addr) &&
         pe.inFile(target.addr + 4) && pe.sectionForVa(target.addr) === pe.sectionForVa(target.addr + 4) &&
         pe.read(target.addr, 1)[0] === 0xe9 && ((target.addr + 5 + pe.readU32(target.addr + 1)) >>> 0) === actual;
-      if (target.addr !== actual && !bypassesThunk && (symName.includes('.obj|') || !sameTarget(pe, target, actual))) {
+      if (target.addr !== actual && !bypassesThunk && (symName.includes('.obj|') || !sameTarget(pe, target, actual, sizeAt))) {
         ok = false;
         reason = `references ${id} (0x${hex(target.addr)}) but original references 0x${hex(actual)}`;
       }
@@ -586,8 +586,15 @@ const EH_PROLOG = Buffer.from([0x55, 0x8b, 0xec, 0x6a, 0xff, 0x68]);
  * prologue (`push ebp; mov ebp,esp; push -1; push handler`), whose stubs differ only in the FuncInfo
  * they load. Two import address table slots that import the same DLL export also reach the same
  * code: the loader fills both with that export's address.
+ *
+ * The copies' own calls may reach copies too: two instantiations of one template in two units call
+ * their own copies of its helpers, which ICF left apart for the same reason. With the symbol sizes
+ * (`sizeAt`), a `call`/`jmp` whose targets differ is accepted when those targets are themselves the
+ * same code (same size and bytes but for such references), proven recursively. A copy without an
+ * EH prologue is accepted only when such a nested copy explains its difference: ICF folds identical
+ * functions, so only differing callees can have kept two of them.
  */
-export function sameTarget(pe, target, actual) {
+export function sameTarget(pe, target, actual, sizeAt = null) {
   try {
     const imports = pe.imports();
     const slot = imports.get(actual);
@@ -599,15 +606,60 @@ export function sameTarget(pe, target, actual) {
     if (!size || size < EH_PROLOG.length + 4 || !pe.isCode(actual)) return false;
     const a = pe.read(target.addr, size);
     const b = pe.read(actual, size);
-    if (!a.subarray(0, EH_PROLOG.length).equals(EH_PROLOG) || !b.subarray(0, EH_PROLOG.length).equals(EH_PROLOG)) return false;
+    const nested = sizeAt ? nestedCopies(pe, sizeAt, target.addr, actual) : null;
+    if (!a.subarray(0, EH_PROLOG.length).equals(EH_PROLOG) || !b.subarray(0, EH_PROLOG.length).equals(EH_PROLOG)) {
+      return !!nested && sizeAt(actual) === size && sameBytes(a, b, actual - target.addr, nested) && nested.used > 0;
+    }
     const at = EH_PROLOG.length;
     const relocs = pe.baseRelocations();
     if (relocs.size && !(relocs.has(target.addr + at) && relocs.has(actual + at))) return false;
     if (!sameHandlerStub(pe, a.readUInt32LE(at), b.readUInt32LE(at))) return false;
     a.writeUInt32LE(b.readUInt32LE(at), at);
-    return sameBytes(a, b, actual - target.addr);
+    return sameBytes(a, b, actual - target.addr, nested);
   } catch {
     return false;
+  }
+}
+
+const NESTED_DEPTH = 4;
+
+/**
+ * Accepts a differing rel32 field of a `call`/`jmp` at `p` when both targets are the same code
+ * (counted in `used`). Function extents come from the symbol database (`sizeAt`); without a known
+ * equal size, no claim. Bounded depth; a pair being proven is assumed equal (mutual recursion).
+ */
+function nestedCopies(pe, sizeAt, baseA, baseB, depth = 0, active = new Set()) {
+  const accept = (a, b, p) => {
+    if (depth >= NESTED_DEPTH || p < 1 || (a[p - 1] !== 0xe8 && a[p - 1] !== 0xe9) || a[p - 1] !== b[p - 1]) return false;
+    const x = (baseA + p + 4 + a.readInt32LE(p)) >>> 0;
+    const y = (baseB + p + 4 + b.readInt32LE(p)) >>> 0;
+    const same = sameCode(pe, sizeAt, x, y, depth + 1, active);
+    if (same) accept.used++;
+    return same;
+  };
+  accept.used = 0;
+  return accept;
+}
+
+/** Two functions in the image are the same code: same size and bytes, relative references to the same (or same-code) targets. */
+function sameCode(pe, sizeAt, x, y, depth, active) {
+  if (x === y) return true;
+  const key = x < y ? `${x}:${y}` : `${y}:${x}`;
+  if (active.has(key)) return true;
+  const size = sizeAt(x);
+  if (!size || size !== sizeAt(y) || !pe.isCode(x) || !pe.isCode(y)) return false;
+  const a = pe.read(x, size);
+  const b = pe.read(y, size);
+  active.add(key);
+  try {
+    if (size >= EH_PROLOG.length + 4 && a.subarray(0, EH_PROLOG.length).equals(EH_PROLOG) && b.subarray(0, EH_PROLOG.length).equals(EH_PROLOG)) {
+      const at = EH_PROLOG.length;
+      if (!sameHandlerStub(pe, a.readUInt32LE(at), b.readUInt32LE(at))) return false;
+      a.writeUInt32LE(b.readUInt32LE(at), at);
+    }
+    return sameBytes(a, b, y - x, nestedCopies(pe, sizeAt, x, y, depth, active));
+  } finally {
+    active.delete(key);
   }
 }
 
@@ -624,13 +676,19 @@ function sameHandlerStub(pe, x, y) {
   return sameBytes(a.subarray(0, mov + 10), b.subarray(0, mov + 10), y - x);
 }
 
-/** Equal bytes, where a 4-byte field may differ only as a relative reference to the same target. */
-function sameBytes(a, b, delta) {
+/**
+ * Equal bytes, where a 4-byte field may differ only as a relative reference to the same target, or,
+ * when `nested` accepts it, as a call/jmp to a different but equivalent target.
+ */
+function sameBytes(a, b, delta, nested = null) {
   for (let i = 0; i < a.length; i++) {
     if (a[i] === b[i]) continue;
     let field = -1;
     for (let p = Math.max(0, i - 3); p <= i && field < 0; p++) {
       if (p + 4 <= a.length && ((a.readInt32LE(p) - b.readInt32LE(p)) | 0) === delta) field = p;
+    }
+    for (let p = Math.max(1, i - 3); p <= i && field < 0 && nested; p++) {
+      if (p + 4 <= a.length && nested(a, b, p)) field = p;
     }
     if (field < 0) return false;
     i = field + 3;

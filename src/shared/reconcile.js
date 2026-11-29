@@ -17,10 +17,13 @@ import { hex } from './annotations.js';
 export function reconcile(check, symbols, pe = null) {
   const byAddr = new Map();
   const byDecorated = new Map();
+  const sizes = new Map();
   for (const s of symbols.values()) {
     if (s.addr != null) byAddr.set(s.addr, s);
     if (s.decorated) byDecorated.set(s.decorated, s);
+    if (s.kind === 'function' && s.addr != null && s.interior_owner_id == null) sizes.set(s.addr, sizes.has(s.addr) && sizes.get(s.addr) !== s.size ? null : s.size ?? null);
   }
+  const sizeAt = (addr) => sizes.get(addr) ?? null;
 
   const claims = new Map(); // decorated -> addr
   const conflicts = [];
@@ -44,7 +47,7 @@ export function reconcile(check, symbols, pe = null) {
       // original's target is its address here (unless another symbol already holds it).
       ok.add(decorated);
       if (!atAddr) learnedAddresses.push({ id: named.id, decorated, addr });
-    } else if (named && named.addr !== addr && pe && sameTarget(pe, named, addr)) {
+    } else if (named && named.addr !== addr && pe && sameTarget(pe, named, addr, sizeAt)) {
       // The original reaches the named function through a thunk or an EH-only copy of it.
       ok.add(decorated);
     } else if (named && named.addr !== addr) {

@@ -378,6 +378,41 @@ test('a thunk or an EH-only copy of a named function reaches the same code', () 
   assert.ok(!sameTarget(changed.pe, changed.target, changed.COPY), 'a copy with other code');
 });
 
+// Two template copies (no EH prologue) whose only difference is a call to each one's own copy of
+// a helper; the helper copies are byte-identical but for a rel32 call to one shared target.
+function nestedCopyImage({ helpersDiffer = false } = {}) {
+  const text = Buffer.alloc(0x200, 0xcc);
+  const BASE = 0x401000, FN = BASE, COPY = BASE + 0x40, H1 = BASE + 0x80, H2 = BASE + 0xa0, SHARED = BASE + 0xc0, OTHER = BASE + 0xd0;
+  const put = (va, hex) => Buffer.from(hex, 'hex').copy(text, va - BASE);
+  const call = (from, to) => put(from, 'e8' + Buffer.from(Int32Array.of(to - from - 5).buffer).toString('hex'));
+  for (const [fn, helper] of [[FN, H1], [COPY, H2]]) {
+    put(fn, '558bec');
+    call(fn + 3, helper);
+    put(fn + 8, '5dc3');
+  }
+  for (const helper of [H1, H2]) {
+    put(helper, '6a01');
+    call(helper + 2, SHARED);
+    put(helper + 7, '59c3');
+  }
+  if (helpersDiffer) put(H2, '6a02');
+  put(SHARED, 'c3');
+  put(OTHER, '558bec90905dc3cccccc');
+  const pe = new PEImage(buildPe({ sections: [{ name: '.text', rva: 0x1000, data: text }] }));
+  const sizes = new Map([[FN, 10], [COPY, 10], [H1, 9], [H2, 9], [SHARED, 1], [OTHER, 10]]);
+  return { pe, target: { addr: FN, size: 10 }, COPY, OTHER, sizeAt: (a) => sizes.get(a) ?? null };
+}
+
+test('a copy whose calls reach copies of the same helpers is the same code, given the symbol sizes', () => {
+  const { pe, target, COPY, OTHER, sizeAt } = nestedCopyImage();
+  assert.ok(sameTarget(pe, target, COPY, sizeAt), 'helpers are copies of each other');
+  assert.ok(!sameTarget(pe, target, COPY), 'without symbol sizes nothing is claimed');
+  assert.ok(!sameTarget(pe, target, OTHER, sizeAt), 'same size, other code');
+  assert.ok(!sameTarget(pe, target, COPY, (a) => (a === COPY ? 11 : sizeAt(a))), 'the copy has another size');
+  const differ = nestedCopyImage({ helpersDiffer: true });
+  assert.ok(!sameTarget(differ.pe, differ.target, differ.COPY, differ.sizeAt), 'helpers differ in an immediate');
+});
+
 // .idata at RVA 0x2000: one descriptor for sdk.dll whose IAT holds Foo twice and Bar once.
 function importImage() {
   const idata = Buffer.alloc(0x100);
