@@ -51,6 +51,22 @@ test('ambiguity in the database or the compiled object cannot select the first m
   assert.equal(example({ extra: [['gl_1', qual(unit, original)]] })(key), 'gl_1');
 });
 
+test('a function-local static init guard keeps its identity when only the $S counter changes', () => {
+  const ours = '?$S400@?1??PriestBodyPath2@@YAAAV?$EncryptedName@$0BC@$0?HAMANAFGKGGIIAGB@@@XZ@4IA';
+  const stored = ours.replace('$S400@', '$S401@');
+  const tls = { name: '.tls$', isCode: false };
+  const key = qual(unit, ours);
+  assert.equal(example({ name: ours, stored, section: tls })(key), 'gl_1');
+  assert.equal(example({ name: ours, stored: ours, section: tls })(key), 'gl_1', 'same counter');
+  assert.equal(example({ name: ours, stored: stored.replace('PriestBodyPath2', 'PriestBodyPath3'), section: tls })(key), null, 'another owner');
+  assert.equal(example({ name: ours, stored: stored.replace('@4IA', '@4HA'), section: tls })(key), null, 'another type');
+  assert.equal(example({ name: ours, stored, from: moved, section: tls })(key), null, 'another unit');
+  assert.equal(example({ name: ours, stored, section: tls, extra: [['gl_2', qual(unit, ours.replace('$S400@', '$S7@'))]] })(key), null, 'two guards in the database');
+  assert.equal(example({ name: ours, stored, section: tls, defs: [local(ours), local(ours.replace('$S400@', '$S9@'))] })(key), null, 'two guards compiled');
+  const tagged = '?$S695@?1???RHangameJoinUrl@?A0x6e101330@@QBEAAV?$EncryptedName@$0FA@$0?MDE@@XZ@4IA';
+  assert.equal(example({ name: tagged, stored: tagged.replace('$S695@', '$S696@').replace('6e101330', 'c7bc3558'), section: tls })(qual(unit, tagged)), 'gl_1', 'counter and namespace tag');
+});
+
 test('a moved function static requires its exact externally bound and referencing owner', () => {
   for (const [name, owner] of [[guard, instance], ['?buf@?7??Read@@YAXXZ@4PADA', '?Read@@YAXXZ']]) {
     const args = { from: moved, name, stored: name, owner };

@@ -2,12 +2,19 @@
 // including its lexical scope and type, not its initial bytes or the VA in the caller.
 const scopedLocal = /^(?:\?[\w$]+@\?|\?\?__J\?)/;
 const namespaceTag = /@\?A0x[0-9a-f]{8}@/g;
+// MSVC numbers the hidden init-guard flag of a function-local static ($S<n>) per object, in the
+// order it meets them, so every edit earlier in the unit renumbers it. The counter is not part
+// of the identity: the rest of the name (scope, owner, type) is.
+const initGuard = /^\?\$S\d+@/;
 const basename = path => path.slice(Math.max(path.lastIndexOf('/'), path.lastIndexOf('\\')) + 1);
 
 function tagged(name) {
-  const tags = name.match(namespaceTag);
+  const counted = initGuard.test(name);
+  const base = counted ? name.replace(initGuard, '?$S#@') : name;
+  const tags = base.match(namespaceTag);
+  if (!tags) return counted ? base : null;
   // Only a single anonymous namespace identity may change within a name.
-  return tags && tags.every(tag => tag === tags[0]) ? name.replaceAll(tags[0], '@?A@') : null;
+  return tags.every(tag => tag === tags[0]) ? base.replaceAll(tags[0], '@?A@') : null;
 }
 
 // For a move we require an externally linked owner, not just another Foo.obj. Recognize
