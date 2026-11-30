@@ -14,7 +14,7 @@ const call = (b, off, target) => b.writeInt32LE(target - (textVa + off + 4), off
 // Build real COFF records and a separately laid out PE, including its import directory and fixups.
 // The final state is deliberately far from the first; all states must be visited even if they
 // call the same runtime target. The helper variant has a second EH graph and a recursive edge.
-function graph({ states = 1, callback, arrayBase = '8b45f00548010000', forwarder, copy = false, guarded = false, helper = !!callback || !!forwarder, name = nothrow, patch, omitFixup, stride = callback ? 16 + arrayBase.length / 2 : guarded ? 11 : 8 } = {}) {
+function graph({ states = 1, callback, arrayBase = '8b45f00548010000', forwarder, copy = false, guarded = false, helper = !!callback || !!forwarder, name = nothrow, patch, omitFixup, stride = callback ? 16 + arrayBase.length / 2 : guarded ? 11 : 8, boundAt, sameCopy } = {}) {
   const names = [], sym = (name, section, value = 0, type = 0) => {
     names.push({ name, section, value, type, storageClass: section ? 3 : 2 });
     return names.length - 1;
@@ -91,7 +91,8 @@ function graph({ states = 1, callback, arrayBase = '8b45f00548010000', forwarder
   const functions = new Map(obj.functions().map(f => [f.name, f]));
   const known = new Map([['___CxxFrameHandler3', textVa + 0x30], [helperName, textVa + 0xe0], ['_mustMatch', textVa + anchor]]);
   if (callback) known.set(callback, textVa + anchor);
-  return compareX86Handler({ obj, functions, known: n => known.get(n), pe }, functions.get(names[owner].name), obj.symbols[handler], textVa, textVa + 0xe8);
+  if (boundAt != null) known.set(name, textVa + boundAt);
+  return compareX86Handler({ obj, functions, known: n => known.get(n), pe, sameCopy }, functions.get(names[owner].name), obj.symbols[handler], textVa, textVa + 0xe8);
 }
 
 test('cleanup may bypass an emitted tail jump only to its exact bound destination', () => {
@@ -141,4 +142,14 @@ test('only the vector destructor iterator may take a structurally equivalent des
   assert.notEqual(graph({ callback, omitFixup: textVa + 0x201 })?.ok, true);
   assert.equal(graph({ callback, patch: ({ text }) => text[0x213]++ })?.ok, false, 'iterator target differs');
   assert.equal(graph({ callback, patch: ({ text }) => text[0x94]++ })?.ok, false, 'callback body differs');
+});
+
+test('a cleanup call may reach another copy of its bound function only when the copy proof accepts the pair', () => {
+  // The action calls textVa+0x40; the database binds the callee to textVa+0x90.
+  const pairs = [];
+  const accept = (a, b) => (pairs.push([a, b]), a === textVa + 0x90 && b === textVa + 0x40);
+  assert.equal(graph({ name: '_tidy', boundAt: 0x90, sameCopy: accept })?.ok, true);
+  assert.deepEqual(pairs, [[textVa + 0x90, textVa + 0x40]], 'compares the bound body with the linked one');
+  assert.equal(graph({ name: '_tidy', boundAt: 0x90, sameCopy: () => false })?.ok, false, 'no proof, different target');
+  assert.equal(graph({ name: '_tidy', boundAt: 0x90 })?.ok, false, 'no copy proof available');
 });

@@ -190,7 +190,10 @@ export function compareObject({ obj, listing, file, annotations, symbols, nameIn
   const withLocalNames = (fn) =>
     fn.relocs.some((r) => local.has(r.symbol?.name)) ? { ...fn, relocs: fn.relocs.map((r) => (local.has(r.symbol?.name) ? { ...r, symbol: { ...r.symbol, name: qualify(r.symbol.name) } } : r)) } : fn;
   const eh = !obj.is64 && !pe.is64 ? { obj, functions: objFns, pe, known: (name) => symbols.get(resolve(qualify(name)))?.addr } : null;
-  if (eh) eh.proveCode = createLocalCodeProof({ ...eh, symbols, sizeAt });
+  if (eh) {
+    eh.proveCode = createLocalCodeProof({ ...eh, symbols, sizeAt });
+    eh.sameCopy = (expected, actual) => !!sizeAt && sameTarget(pe, { addr: expected, size: sizeAt(expected) }, actual, sizeAt);
+  }
   const procsBySymbol = new Map(listing.procs.map((p) => [p.symbol, p]));
 
   const functions = [];

@@ -31,7 +31,7 @@ function arrayDtorCallback(fn, r, parent) {
     fn.relocs[1].symbol?.name === '??_M@YGXPAXIIP6EX0@Z@Z' && !b.readInt32LE(pos + 2);
 }
 
-export function compareX86Handler({ obj, functions, pe, known }, owner, handler, va, ownerVa, onUnresolved, onCatch) {
+export function compareX86Handler({ obj, functions, pe, known, sameCopy }, owner, handler, va, ownerVa, onUnresolved, onCatch) {
   const seen = new Map();
   const active = new Map();
   const deletes = new Map();
@@ -146,6 +146,13 @@ export function compareX86Handler({ obj, functions, pe, known }, owner, handler,
         const def = s.section > 0 ? functions.get(s.name) : null;
         const jump = def || expected != null ? jumpTarget(target) : null;
         if (expected != null && jump === expected && pe.isCode(expected)) return checked;
+        // A direct call's target identity is unobservable: the original may reach another copy of the
+        // bound function (same code, only its own EH tables differ), possibly behind linker thunks on
+        // both sides, as compareFunction accepts for the function body (sameTarget).
+        if (direct && expected != null && sameCopy && pe.isCode(expected)) {
+          const ours = jumpTarget(expected), theirs = jumpTarget(target);
+          if ((ours == null) === (theirs == null) && sameCopy(ours ?? expected, theirs ?? target)) return checked;
+        }
         // The linked target may be a second copy of a template destructor, possibly behind a
         // linker thunk. Prove the actual COFF body including its own FH3 graph, not a PE prefix.
         if (obj.section(s.section)?.isComdat && def && def.section === s.section && def.offset === s.value) {
