@@ -502,6 +502,12 @@ The evidence `reason` must be a nonblank string of at most 500 characters.
 Unknown request fields are rejected. Existing `size`, `name` and `retire` fields
 remain available; a swap cannot be combined with other corrections.
 
+A function marked `// VIRTUALIZED:` can neither match bytes nor pass peer review, so an
+admin confirms the body main has with `POST /api/admin/symbols/:id/confirm-virtualized`
+and `{"reason":"where the body comes from"}`. The function must be merged into main with the
+marker there, and its original must be a protector stub; it then counts as peer-confirmed.
+Each confirmation is recorded as a `virtualized_confirmed` event.
+
 A name already mapped to another ID returns HTTP 409 without applying any part
 of the request. A swap requires two distinct, existing, unambiguous mappings
 whose symbols have the same kind; it exchanges only their decorated names in

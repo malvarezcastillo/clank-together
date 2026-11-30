@@ -9,7 +9,7 @@ import { Store, now } from './db.js';
 import { Accounts, AccountError, hasRole, ROLES } from './accounts.js';
 import { Repo, serveGit } from './git.js';
 import { Tasks, untrusted } from './tasks.js';
-import { Verifier } from './verify.js';
+import { Verifier, virtualizedMarker, isVirtualizedStub } from './verify.js';
 import { Merger } from './merge.js';
 import { Maintenance } from './maintenance.js';
 import { PeerReviews } from './peer.js';
@@ -1187,6 +1187,35 @@ export function createApp(ctx) {
       return { id: sym.id, ...changes };
     });
     return result;
+  });
+
+  // A function whose original is a protector stub can neither match bytes nor go through peer
+  // review (the body is maintainer-only, and resubmitting it unchanged is not new work). An admin
+  // confirms the code main has, with the evidence for it; byte matching stays the rule elsewhere.
+  router.on('POST', '/api/admin/symbols/:id/confirm-virtualized', async ({ req, params }) => {
+    const user = auth(req, { role: 'admin' });
+    const body = await readJson(req, 4096);
+    if (typeof body?.reason !== 'string' || !body.reason.trim() || body.reason.length > 500) throw new HttpError(400, 'reason must be 1-500 characters: where the body on main comes from');
+    const sym = store.get(`SELECT s.id, s.kind, fs.status, fs.confirmed, t.state FROM symbols s LEFT JOIN func_status fs ON fs.symbol_id = s.id LEFT JOIN tasks t ON t.symbol_id = s.id WHERE s.id = ?`, params.id);
+    if (!sym) throw new HttpError(404, 'no such symbol');
+    if (sym.kind !== 'function' || !sym.status || sym.state !== 'done') throw new HttpError(409, `${sym.id} is not a function merged into main`);
+    if (sym.status === 'exact' || sym.status === 'match_unresolved' || sym.confirmed) throw new HttpError(409, `${sym.id} is already done`);
+    const head = repo.head();
+    let hits = '';
+    try { hits = await repo.readGit(['grep', '-l', '-z', '-E', `^[[:space:]]*//[[:space:]]*FUNCTION[[:space:]]*:[[:space:]]*${sym.id}([[:space:]]|$)`, head, '--']); }
+    catch (e) { if (e.code !== 1) throw e; }
+    const files = {};
+    for (const f of hits.split('\0').filter((x) => x.startsWith(`${head}:`))) files[f] = await repo.readGit(['show', f]);
+    const marker = virtualizedMarker(files, sym.id);
+    if (!marker) throw new HttpError(409, `${sym.id} carries no // VIRTUALIZED: marker on main`);
+    const v = store.currentVersion();
+    const addr = v && store.get('SELECT addr, size FROM symbol_addresses WHERE symbol_id = ? AND version_id = ?', sym.id, v.id);
+    if (!addr || !isVirtualizedStub(ctx.getPe(), addr.addr, addr.size)) throw new HttpError(409, `the original of ${sym.id} is not a protector stub`);
+    store.tx(() => {
+      store.run('UPDATE func_status SET confirmed = 1 WHERE symbol_id = ?', sym.id);
+      store.event('virtualized_confirmed', user.id, { symbol: sym.id, marker, commit: head, reason: body.reason.trim() });
+    });
+    return { id: sym.id, confirmed: true, marker };
   });
 
   // --- the original function (assembly, pseudocode) for contributors without a local Ghidra.
