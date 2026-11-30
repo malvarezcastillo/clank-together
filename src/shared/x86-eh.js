@@ -2,6 +2,10 @@
 // the linker can fold actions and reorder tables. An unproved edge is not a match.
 import { relocInfo } from './coff.js';
 import { proveInitThreadAbort } from './init-thread-abort.js';
+import { x86InsnLength } from './x86len.js';
+
+// push ebp; mov ebp,esp; push -1; push <handler>: the FH3 frame whose state lives at [ebp-4].
+const ehFrame = Buffer.from('558bec6aff68', 'hex');
 
 // v142 14.29.30133 x86 msvcrt.lib, delete_scalar_nothrow.obj and delete_scalar.obj:
 // ??3@YAXPAXABUnothrow_t@std@@@Z = 55 8b ec ff 75 08 e8 <REL32 ??3@YAXPAX@Z> 59 5d c3
@@ -230,6 +234,84 @@ export function compareX86Handler({ obj, functions, pe, known, sameCopy }, owner
     return compare(sec.data.subarray(sym.value, sym.value + size), relocs, addr, edge);
   }
 
+  // The states the function's own code can put in [ebp-4], or null when that is not provable:
+  // the FH3 frame prologue, then only `mov byte/dword ptr [ebp-4], imm` may touch the slot.
+  // A linear sweep cannot see past an inline switch table, so a table jump (FF /4 with SIB) is null.
+  function enteredStates(at, size) {
+    const b = body(at, size);
+    if (!b || !b.subarray(0, ehFrame.length).equals(ehFrame)) return null;
+    const states = new Set();
+    for (let i = 0; i < b.length;) {
+      const n = x86InsnLength(b, i);
+      if (!n || i + n > b.length) return null;
+      const insn = b.subarray(i, i + n);
+      if (n === 4 && insn[0] === 0xc6 && insn[1] === 0x45 && insn[2] === 0xfc) {
+        // A byte store is the state only above an earlier small state; 0xff would be the -1 byte.
+        if (insn[3] === 0xff) return null;
+        states.add(insn[3]);
+      } else if (n === 7 && insn[0] === 0xc7 && insn[1] === 0x45 && insn[2] === 0xfc) {
+        states.add(insn.readInt32LE(3));
+      } else if (insn[0] === 0xff && n >= 3 && (insn[1] & 0x38) === 0x20 && (insn[1] & 0x07) === 0x04) {
+        return null;
+      } else {
+        for (let k = 1; k + 1 < n; k++) {
+          if ((insn[k] & 0xc7) === 0x45 && insn[k + 1] === 0xfc) return null;
+          if ((insn[k] & 0xc7) === 0x85 && k + 4 < n && insn.readInt32LE(k + 1) === -4) return null;
+        }
+      }
+      i += n;
+    }
+    return states;
+  }
+
+  // FH3 reads an unwind entry only while unwinding from the state [ebp-4] holds, following toState.
+  // MSVC can leave an entry the function never enters (one with no action, or a destructor no state
+  // reaches) in one build and not in the other, shifting maxState. Without try blocks, compare exactly
+  // the entries the code can reach; their numbers are shared by both builds' identical code. Null:
+  // not provable this way (the strict comparison's result stands).
+  function reachableUnwind(sym, data, addr, parent, parentAddr, depth) {
+    if (!fileRange(addr, 36) || !pointer(addr + 8)) return null;
+    const original = pe.read(addr, 36);
+    if (original.readUInt32LE() !== 0x19930522 || !original.subarray(12, 36).equals(data.subarray(12, 36))) return null;
+    const ours = data.readUInt32LE(4), theirs = original.readUInt32LE(4), at = original.readUInt32LE(8);
+    if (!ours || !theirs || theirs > 4096 || !fileRange(at, theirs * 8) || pe.isCode(at)) return null;
+    const sec = obj.section(sym.section);
+    const slot = sec.relocs.find(r => r.offset === sym.value + 8);
+    const table = slot && obj.symbols[slot.symbolIndex];
+    const tsec = table && obj.section(table.section);
+    if (table?.name !== `__unwindtable$${parent.name}` || tsec?.name !== '.xdata$x' || table.value + ours * 8 > tsec.data.length) return null;
+    const entered = enteredStates(parentAddr, parent.bytes.length);
+    if (!entered) return null;
+    accounting(theirs * 8);
+    const linked = pe.read(at, theirs * 8);
+    const local = tsec.data.subarray(table.value, table.value + ours * 8);
+    const reach = new Set(), queue = [...entered];
+    while (queue.length) {
+      const s = queue.pop();
+      if (s === -1 || reach.has(s)) continue;
+      if (s < 0 || s >= ours || s >= theirs) return null;
+      reach.add(s);
+      const to = local.readInt32LE(s * 8);
+      if (to !== linked.readInt32LE(s * 8)) return different('different EH unwind state');
+      queue.push(to);
+    }
+    for (const s of reach) {
+      const field = table.value + s * 8 + 4;
+      const action = tsec.relocs.find(r => r.offset === field);
+      const target = linked.readUInt32LE(s * 8 + 4);
+      if (local.readUInt32LE(s * 8 + 4) !== 0) return null;
+      if (!action) {
+        if (target !== 0) return different('different EH unwind action');
+        continue;
+      }
+      const info = relocInfo(obj.machine, action.type), fn = obj.symbols[action.symbolIndex];
+      if (info.kind !== 'abs' || !fn.name.startsWith(`__unwindfunclet$${parent.name}$`) || !pointer(at + s * 8 + 4)) return null;
+      const result = code(fn, target, parent, parentAddr, depth + 1);
+      if (!result.ok) return result;
+    }
+    return checked;
+  }
+
   function info(sym, addr, parent, parentAddr, depth) {
     const sec = obj.section(sym.section);
     const data = sec?.data.subarray(sym.value, sym.value + 36);
@@ -240,7 +322,7 @@ export function compareX86Handler({ obj, functions, pe, known, sameCopy }, owner
     if ((nodesLeft -= states + tries) < 0) return unknown();
     const slots = sec.relocs.filter(r => r.offset >= sym.value && r.offset < sym.value + 36).map(r => r.offset - sym.value);
     if (slots.length !== Number(states !== 0) + Number(tries !== 0) || Boolean(states) !== slots.includes(8) || Boolean(tries) !== slots.includes(16)) return unknown();
-    return record(sym, 36, addr, (r, table, addend) => {
+    const strict = record(sym, 36, addr, (r, table, addend) => {
       if (r.kind !== 'abs' || addend) return unknown();
       if (r.offset === 16 && r.symbol.name === `__tryblocktable$${parent.name}`) {
         const blocks = obj.section(r.symbol.section);
@@ -264,6 +346,8 @@ export function compareX86Handler({ obj, functions, pe, known, sameCopy }, owner
         return code(action.symbol, entry, parent, parentAddr, depth + 1);
       }, at => at % 8 === 4 ? false : undefined);
     });
+    if (strict.ok || tries) return strict;
+    return reachableUnwind(sym, data, addr, parent, parentAddr, depth) ?? strict;
   }
 
   try {
