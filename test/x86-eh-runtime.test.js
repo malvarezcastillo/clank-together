@@ -14,7 +14,7 @@ const call = (b, off, target) => b.writeInt32LE(target - (textVa + off + 4), off
 // Build real COFF records and a separately laid out PE, including its import directory and fixups.
 // The final state is deliberately far from the first; all states must be visited even if they
 // call the same runtime target. The helper variant has a second EH graph and a recursive edge.
-function graph({ states = 1, callback, arrayBase = '8b45f00548010000', forwarder, copy = false, guarded = false, helper = !!callback || !!forwarder, name = nothrow, patch, omitFixup, stride = callback ? 16 + arrayBase.length / 2 : guarded ? 11 : 8, boundAt, sameCopy } = {}) {
+function graph({ states = 1, callback, arrayBase = '8b45f00548010000', forwarder, copy = false, unbound = false, guarded = false, helper = !!callback || !!forwarder, name = nothrow, patch, omitFixup, stride = callback ? 16 + arrayBase.length / 2 : guarded ? 11 : 8, boundAt, sameCopy } = {}) {
   const names = [], sym = (name, section, value = 0, type = 0) => {
     names.push({ name, section, value, type, storageClass: section ? 3 : 2 });
     return names.length - 1;
@@ -89,7 +89,7 @@ function graph({ states = 1, callback, arrayBase = '8b45f00548010000', forwarder
     { name: '.idata', data: imports, rva: irva, characteristics: 0x40000040 },
   ], baseRelocs: fixups.filter(at => at !== omitFixup), imports: { rva: irva, size: 40 } }));
   const functions = new Map(obj.functions().map(f => [f.name, f]));
-  const known = new Map([['___CxxFrameHandler3', textVa + 0x30], [helperName, textVa + 0xe0], ['_mustMatch', textVa + anchor]]);
+  const known = new Map([['___CxxFrameHandler3', textVa + 0x30], [helperName, textVa + 0xe0], ...(unbound ? [] : [['_mustMatch', textVa + anchor]])]);
   if (callback) known.set(callback, textVa + anchor);
   if (boundAt != null) known.set(name, textVa + boundAt);
   return compareX86Handler({ obj, functions, known: n => known.get(n), pe, sameCopy }, functions.get(names[owner].name), obj.symbols[handler], textVa, textVa + 0xe8);
@@ -101,6 +101,12 @@ test('cleanup may bypass an emitted tail jump only to its exact bound destinatio
   assert.notEqual(graph({ forwarder: 'e900000000', patch: ({ text }) => text[0x201]++ })?.ok, true);
   assert.equal(graph({ forwarder: 'e900000000', copy: true })?.ok, true);
   for (const at of [0xc1, 0x101]) assert.equal(graph({ forwarder: 'e900000000', copy: true, patch: ({ text }) => text[at]++ })?.ok, false);
+});
+
+test('cleanup that bypasses a tail jump to an unbound body must reach an identical copy of it', () => {
+  assert.equal(graph({ forwarder: 'e900000000', copy: true, unbound: true })?.ok, true);
+  assert.equal(graph({ forwarder: 'e900000000', copy: true, unbound: true, patch: ({ text }) => text[0x101]++ })?.ok, false);
+  assert.notEqual(graph({ forwarder: 'e900000000', unbound: true })?.ok, true, 'an imported, unbound target has no body to prove');
 });
 
 test('FH3 follows every action of a large unwind table and the complete nothrow-delete chain', () => {

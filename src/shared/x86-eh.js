@@ -166,10 +166,14 @@ export function compareX86Handler({ obj, functions, pe, known, sameCopy }, owner
               const bound = known(tail.symbol.name);
               if (bound === target) return checked;
               const impl = functions.get(tail.symbol.name);
-              if (direct && jump == null && bound != null && pe.isCode(bound) && obj.section(tail.symbol.section)?.isComdat &&
+              // An unbound implementation has no identity to compare: prove its whole body,
+              // including its own FH3 graph, at the original's destination instead.
+              if (direct && jump == null && (bound == null || pe.isCode(bound)) && obj.section(tail.symbol.section)?.isComdat &&
                   impl?.bytes.length > 5 && impl.section === tail.symbol.section && impl.offset === tail.symbol.value) {
-                const originalBody = code(tail.symbol, bound, impl, bound, depth + 1);
-                if (!originalBody.ok) return originalBody;
+                if (bound != null) {
+                  const originalBody = code(tail.symbol, bound, impl, bound, depth + 1);
+                  if (!originalBody.ok) return originalBody;
+                }
                 return code(tail.symbol, target, impl, target, depth + 1);
               }
             }
