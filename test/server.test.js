@@ -44,6 +44,9 @@ before(async () => {
   ctx.tasks.generate();
   ctx.verifier.start();
   server = createApp(ctx);
+  // fetch reuses pooled sockets; with the default 5 s idle timeout the server can close one just
+  // as a request is sent on it after a slow step (ECONNRESET). Idle sockets stay open in tests.
+  server.keepAliveTimeout = 0;
   await new Promise((r) => server.listen(0, '127.0.0.1', r));
   base = `http://127.0.0.1:${server.address().port}`;
   ctx.config.publicUrl = base;
