@@ -444,9 +444,11 @@ export function compareFunction({ fn, addr, origSize, pe, resolve, symbols, proc
     if (literal) {
       const res = compareLiteral(literal, actual, pe, symName);
       relocResults.push({ offset: r.offset, symbol: symName, id: null, ok: res.ok, unresolved: false, actual, reason: res.reason, literal: true });
-      // A constant has no address of its own: what the code reaches is its content.
+      // A constant has no address of its own: what the code reaches is its content. A small one
+      // keeps its bytes, so a name bound to an address where the original holds the same bytes
+      // counts as the same code (maintenance sameConstantBytes).
       effective.push(`${r.offset}:${r.kind}:=${literalKey(literal, symName)}+${addend}`);
-      if (!addend) constants.push({ index: effective.length - 1, bytes: bytesKey(literal) });
+      if (!addend) constants.push({ index: effective.length - 1, bytes: bytesKey(literal), ...(literal.length <= 64 && { hex: literal.toString('hex') }) });
       continue;
     }
 

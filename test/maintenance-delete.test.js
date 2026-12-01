@@ -144,3 +144,18 @@ test('a constant spelled differently is still a change when anything else differ
   assert.equal(sameConstantBytes(was, constantRead({ named: false, bytes: 'k', bytesHash: 'c' }), none, none), false, 'other code bytes');
   assert.equal(sameConstantBytes(was, constantRead({ named: true, bytes: 'k' }), none, none), false, 'nothing swapped');
 });
+
+test('a literal and a name bound where the original holds its bytes are the same code', () => {
+  const at = 0x1115448;
+  const parts = (target, constants) => ({ bytesHash: 'b', is64: false, effective: [`4:abs:${target}`, '9:rel:4198400'], unresolvedRefs: [], ...(constants && { constants }) });
+  const fn = (p) => ({ effectiveParts: p, effectiveHash: hashEffectiveParts(p) });
+  const bound = (where) => fn(parts(`${where}`));
+  const literal = (hex) => fn(parts('=lit+0', [{ index: 0, bytes: 'k', ...(hex && { hex }) }]));
+  const original = (addr, length) => (addr === at && length === 4 ? Buffer.from('3333333f', 'hex') : null);
+  assert.equal(sameConstantBytes(bound(at), literal('3333333f'), none, none, original), true);
+  assert.equal(sameConstantBytes(literal('3333333f'), bound(at), none, none, original), true, 'either direction');
+  assert.equal(sameConstantBytes(bound(at), literal('0000c03f'), none, none, original), false, 'other bytes there');
+  assert.equal(sameConstantBytes(bound(at + 4), literal('3333333f'), none, none, original), false, 'a name bound elsewhere');
+  assert.equal(sameConstantBytes(bound(at), literal(null), none, none, original), false, 'a literal too large to keep');
+  assert.equal(sameConstantBytes(bound(at), literal('3333333f'), none, none), false, 'without the original');
+});

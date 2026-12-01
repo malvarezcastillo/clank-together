@@ -47,27 +47,38 @@ export function plainIdentifier(name) {
 }
 
 /**
- * Whether `old` and `f` differ only in constants spelled as a literal on one side and as a named
- * read-only constant on the other (`"text"` for `kText`) with exactly the same bytes: the code
- * reads the same constant either way. compare.js records what each whole constant reference holds
- * (effectiveParts.constants); every other byte and reference must be the same.
+ * Whether `old` and `f` differ only in how they spell a constant: a literal on one side, and on the
+ * other a named read-only constant with exactly the same bytes (`"text"` for `kText`), or a name
+ * bound to an address where the original holds exactly the literal's bytes (`0.7f` for a global
+ * annotated at the compiler's constant). compare.js records what each whole constant reference
+ * holds (effectiveParts.constants); every other byte and reference must be the same.
  * @param {(name: string) => number|null} addressOld  decorated name -> address, main's side
  * @param {(name: string) => number|null} addressNew  likewise for the change
+ * @param {(addr: number, length: number) => Buffer|null} originalAt  the original's initialized bytes
  */
-export function sameConstantBytes(old, f, addressOld, addressNew) {
+export function sameConstantBytes(old, f, addressOld, addressNew, originalAt = () => null) {
   const was = resolvedEffectiveParts(old, addressOld);
   const is = resolvedEffectiveParts(f, addressNew);
   if (!was || !is || was.bytesHash !== is.bytesHash || was.effective.length !== is.effective.length) return false;
   const constantAt = (fn, i) => fn.effectiveParts.constants?.find((c) => c.index === i) ?? null;
   const head = (s) => s.split(':').slice(0, 2).join(':');
+  // A reference resolved to an address: `offset:kind:address` without `=` (content) or `?` (unbound).
+  const boundAt = (entry) => (/^\d+$/.test(entry.split(':')[2] ?? '') ? Number(entry.split(':')[2]) : null);
+  const same = (i) => {
+    const a = constantAt(old, i), b = constantAt(f, i);
+    const literal = a && !a.named ? a : b && !b.named ? b : null;
+    if (!literal || (a && b && !!a.named === !!b.named)) return false;
+    const other = literal === a ? b : a;
+    if (other) return literal.bytes === other.bytes || !!other.prefixes?.includes(literal.bytes);
+    // The other side names an address: the original holds exactly the literal's bytes there.
+    const at = boundAt(literal === a ? is.effective[i] : was.effective[i]);
+    if (at == null || literal.hex == null) return false;
+    return originalAt(at, literal.hex.length / 2)?.toString('hex') === literal.hex;
+  };
   let swapped = 0;
   for (let i = 0; i < is.effective.length; i++) {
     if (was.effective[i] === is.effective[i]) continue;
-    const a = constantAt(old, i), b = constantAt(f, i);
-    if (head(was.effective[i]) !== head(is.effective[i]) || !a || !b || !!a.named === !!b.named) return false;
-    // The named side may carry its section's alignment padding after the terminator.
-    const [named, literal] = a.named ? [a, b] : [b, a];
-    if (literal.bytes !== named.bytes && !named.prefixes?.includes(literal.bytes)) return false;
+    if (head(was.effective[i]) !== head(is.effective[i]) || !same(i)) return false;
     is.effective[i] = was.effective[i];
     swapped++;
   }
@@ -335,6 +346,14 @@ export class Maintenance {
       return renamed > 0 && hashEffectiveParts(was) === hashEffectiveParts(is);
     };
     const out = [];
+    const pe = this.verifier.getPe?.() ?? null;
+    const originalAt = (addr, length) => {
+      try {
+        return pe && pe.inFile(addr) && pe.inFile(addr + length - 1) ? pe.read(addr, length) : null;
+      } catch {
+        return null;
+      }
+    };
     for (const [id, { f, unit }] of bestResults(check)) {
       const old = withMovedObjects(was.get(id), moves);
       if (!old) {
@@ -342,7 +361,7 @@ export class Maintenance {
         continue;
       }
       if (effective(old, addressBefore) !== effective(f, addressNow, old) && !respelled(old, f) &&
-          !sameConstantBytes(old, f, (name) => addressBefore(name) ?? byOldObject(name) ?? helper(old, null, name) ?? local(old, name) ?? callee(name), (name) => addressNow(name) ?? byOldObject(name) ?? helper(f, old, name) ?? local(f, name) ?? callee(name))) {
+          !sameConstantBytes(old, f, (name) => addressBefore(name) ?? byOldObject(name) ?? helper(old, null, name) ?? local(old, name) ?? callee(name), (name) => addressNow(name) ?? byOldObject(name) ?? helper(f, old, name) ?? local(f, name) ?? callee(name), originalAt)) {
         out.push({ id, file: unit, why: 'compiled code changed' });
       }
     }
