@@ -6,7 +6,7 @@ import path from 'node:path';
 import { execFileSync } from 'node:child_process';
 import { Repo } from '../src/server/git.js';
 import { lintSubmission } from '../src/shared/lint.js';
-import { withMovedObjects } from '../src/server/maintenance.js';
+import { withMovedObjects, sameConstantBytes } from '../src/server/maintenance.js';
 import { hashEffectiveParts } from '../src/shared/compare.js';
 import { prepareJobDir } from '../src/shared/build.js';
 import { removeUnitsFromCompileCommands, scanAnnotations } from '../src/shared/project.js';
@@ -119,4 +119,28 @@ test('a deleted unit leaves the build list', () => {
   assert.deepEqual(r.removed, ['src/a.cpp']);
   assert.deepEqual(Object.keys(JSON.parse(r.text).units), ['src/b.cpp']);
   assert.equal(removeUnitsFromCompileCommands(project, text, ['src/c.cpp']), null);
+});
+
+// A function reading one constant at offset 4: named on main (unbound file-local), a literal now.
+function constantRead({ named, bytes, prefixes = [], other = '9:rel:4198400', bytesHash = 'b' }) {
+  const effective = [named ? '4:abs:?src/u.obj|?kTitle@@3QBDB+0' : '4:abs:=lit+0', other];
+  const parts = { bytesHash, is64: false, effective, unresolvedRefs: named ? [{ index: 0, name: 'src/u.obj|?kTitle@@3QBDB', addend: 0, prefix: '4:abs:' }] : [],
+    constants: [{ index: 0, bytes, ...(named && { named: true, prefixes }) }] };
+  return { effectiveParts: parts, effectiveHash: hashEffectiveParts(parts) };
+}
+const none = () => null;
+
+test('a named read-only constant and a literal with the same bytes are the same code', () => {
+  assert.equal(sameConstantBytes(constantRead({ named: true, bytes: 'k' }), constantRead({ named: false, bytes: 'k' }), none, none), true);
+  assert.equal(sameConstantBytes(constantRead({ named: false, bytes: 'k' }), constantRead({ named: true, bytes: 'k' }), none, none), true, 'either direction');
+  const padded = constantRead({ named: true, bytes: 'k+pad', prefixes: ['k'] });
+  assert.equal(sameConstantBytes(padded, constantRead({ named: false, bytes: 'k' }), none, none), true, 'section padding after the terminator');
+});
+
+test('a constant spelled differently is still a change when anything else differs', () => {
+  const was = constantRead({ named: true, bytes: 'k' });
+  assert.equal(sameConstantBytes(was, constantRead({ named: false, bytes: 'other' }), none, none), false, 'other bytes');
+  assert.equal(sameConstantBytes(was, constantRead({ named: false, bytes: 'k', other: '9:rel:4198500' }), none, none), false, 'another reference changed');
+  assert.equal(sameConstantBytes(was, constantRead({ named: false, bytes: 'k', bytesHash: 'c' }), none, none), false, 'other code bytes');
+  assert.equal(sameConstantBytes(was, constantRead({ named: true, bytes: 'k' }), none, none), false, 'nothing swapped');
 });

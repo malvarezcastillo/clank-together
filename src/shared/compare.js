@@ -213,7 +213,7 @@ export function compareObject({ obj, listing, file, annotations, symbols, nameIn
         folded.push({ ...base, status: sym?.addr == null ? STATUS.NO_ADDRESS : STATUS.MISSING, score: 0 });
         continue;
       }
-      const r = compareFunction({ fn: withLocalNames(fn), addr: sym.addr, origSize: sym.size, pe, resolve, symbols, proc: procsBySymbol.get(symbol), literalOf: (s) => obj.literal(s), eh, sizeAt });
+      const r = compareFunction({ fn: withLocalNames(fn), addr: sym.addr, origSize: sym.size, pe, resolve, symbols, proc: procsBySymbol.get(symbol), literalOf: (s) => obj.literal(s), constantOf: (s) => obj.constantData(s), eh, sizeAt });
       folded.push({ ...base, addr: sym.addr, status: r.status, score: r.score, size: r.size });
       continue;
     }
@@ -226,7 +226,7 @@ export function compareObject({ obj, listing, file, annotations, symbols, nameIn
       continue;
     }
     const proc = procsBySymbol.get(symbol);
-    const r = compareFunction({ fn: withLocalNames(fn), addr: sym.addr, origSize: sym.size, pe, resolve, symbols, proc, literalOf: (s) => obj.literal(s), eh, sizeAt });
+    const r = compareFunction({ fn: withLocalNames(fn), addr: sym.addr, origSize: sym.size, pe, resolve, symbols, proc, literalOf: (s) => obj.literal(s), constantOf: (s) => obj.constantData(s), eh, sizeAt });
     inferred.push(...r.inferred);
     delete r.inferred;
     const deletingDestructor = /^\?\?1/.test(symbol) && isDeletingDestructor(pe, sym.addr, sym.size);
@@ -326,8 +326,23 @@ function literalKey(bytes, name) {
   return crypto.createHash('sha1').update(path ? `file:${path[1].toLowerCase()}` : bytes).digest('hex').slice(0, 16);
 }
 
+// What a constant holds, as compared between a literal and a named constant (sameConstantBytes).
+function bytesKey(bytes) {
+  return crypto.createHash('sha1').update(bytes).digest('hex').slice(0, 16);
+}
+
+// A named constant's bytes up to the next symbol include alignment padding (at most 15 zeros):
+// the keys of each shorter form that still ends in a zero (a terminator), the full form excluded.
+function constantPrefixes(bytes) {
+  let last = bytes.length - 1;
+  while (last >= 0 && bytes[last] === 0) last--;
+  const out = [];
+  for (let n = Math.max(last + 2, bytes.length - 15); n < bytes.length; n++) out.push(bytesKey(bytes.subarray(0, n)));
+  return out;
+}
+
 /** Compares one compiled function with the original bytes at `addr`. */
-export function compareFunction({ fn, addr, origSize, pe, resolve, symbols, proc, literalOf, eh, sizeAt = null }) {
+export function compareFunction({ fn, addr, origSize, pe, resolve, symbols, proc, literalOf, constantOf = null, eh, sizeAt = null }) {
   const ours = fn.bytes;
   const compareLen = Math.max(ours.length, origSize || 0);
   const orig = pe.read(addr, compareLen);
@@ -337,6 +352,8 @@ export function compareFunction({ fn, addr, origSize, pe, resolve, symbols, proc
   // name bound to that same address count as the same code (effectiveHash).
   const effective = [];
   const unresolvedRefs = [];
+  // Constants the code reads whole, literal or named read-only data: what they hold.
+  const constants = [];
   const inferred = [];
   const baseRelocs = pe.baseRelocations();
   // Without a relocation table every absolute pointer is unmarked, so its value is the only evidence:
@@ -399,6 +416,7 @@ export function compareFunction({ fn, addr, origSize, pe, resolve, symbols, proc
       relocResults.push({ offset: r.offset, symbol: symName, id: null, ok: res.ok, unresolved: false, actual, reason: res.reason, literal: true });
       // A constant has no address of its own: what the code reaches is its content.
       effective.push(`${r.offset}:${r.kind}:=${literalKey(literal, symName)}+${addend}`);
+      if (!addend) constants.push({ index: effective.length - 1, bytes: bytesKey(literal) });
       continue;
     }
 
@@ -455,6 +473,11 @@ export function compareFunction({ fn, addr, origSize, pe, resolve, symbols, proc
     }
     relocResults.push({ offset: r.offset, symbol: symName, id, ok, unresolved: ok && !(target && target.addr != null), actual, reason });
     note(r, symName, target, addend);
+    // A named read-only constant (`static const char kText[] = "..."`): what it holds, so the
+    // same constant written as a literal counts as the same code (maintenance sameConstantBytes).
+    // Its section may pad it to the next symbol's alignment: those zeros are kept as padding.
+    const constant = !addend ? constantOf?.(r.symbol) : null;
+    if (constant) constants.push({ index: effective.length - 1, bytes: bytesKey(constant), named: true, prefixes: constantPrefixes(constant) });
   }
 
   const sameLength = !origSize || origSize === ours.length;
@@ -497,7 +520,7 @@ export function compareFunction({ fn, addr, origSize, pe, resolve, symbols, proc
     // Regions can include equal positions between differences and are capped for display.
     differingBytes: origSize > 0 && sameLength ? diffs.length : null,
     codeHash: codeHash(ours, proc),
-    ...effectiveFingerprint(ours, relocMasked, effective, unresolvedRefs, pe.is64),
+    ...effectiveFingerprint(ours, relocMasked, effective, unresolvedRefs, constants, pe.is64),
     diffRegions: sameLength ? diffRegions(diffs, ours, orig, proc) : [],
     relocations: relocResults.filter((r) => !r.ok || r.unresolved),
     // Where the original points is only meaningful when the code lines up.
@@ -762,11 +785,13 @@ function effectiveFromParts(bytesHash, effective) {
 
 // References to names no symbol of the database has yet (a function renamed in the same
 // submission) keep what is needed to hash them again once the submission's bindings are known.
-function effectiveFingerprint(bytes, masked, effective, unresolvedRefs, is64) {
+// Constants keep what they hold, so a maintenance check can match a literal against a named
+// read-only constant with the same bytes.
+function effectiveFingerprint(bytes, masked, effective, unresolvedRefs, constants, is64) {
   const bytesHash = maskedBytesHash(bytes, masked);
   return {
     effectiveHash: effectiveFromParts(bytesHash, effective),
-    ...(unresolvedRefs.length && { effectiveParts: { bytesHash, effective, unresolvedRefs, is64 } }),
+    ...((unresolvedRefs.length || constants.length) && { effectiveParts: { bytesHash, effective, unresolvedRefs, is64, ...(constants.length && { constants }) } }),
   };
 }
 

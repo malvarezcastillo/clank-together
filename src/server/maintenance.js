@@ -46,6 +46,34 @@ export function plainIdentifier(name) {
   return c ? c[1] : null;
 }
 
+/**
+ * Whether `old` and `f` differ only in constants spelled as a literal on one side and as a named
+ * read-only constant on the other (`"text"` for `kText`) with exactly the same bytes: the code
+ * reads the same constant either way. compare.js records what each whole constant reference holds
+ * (effectiveParts.constants); every other byte and reference must be the same.
+ * @param {(name: string) => number|null} addressOld  decorated name -> address, main's side
+ * @param {(name: string) => number|null} addressNew  likewise for the change
+ */
+export function sameConstantBytes(old, f, addressOld, addressNew) {
+  const was = resolvedEffectiveParts(old, addressOld);
+  const is = resolvedEffectiveParts(f, addressNew);
+  if (!was || !is || was.bytesHash !== is.bytesHash || was.effective.length !== is.effective.length) return false;
+  const constantAt = (fn, i) => fn.effectiveParts.constants?.find((c) => c.index === i) ?? null;
+  const head = (s) => s.split(':').slice(0, 2).join(':');
+  let swapped = 0;
+  for (let i = 0; i < is.effective.length; i++) {
+    if (was.effective[i] === is.effective[i]) continue;
+    const a = constantAt(old, i), b = constantAt(f, i);
+    if (head(was.effective[i]) !== head(is.effective[i]) || !a || !b || !!a.named === !!b.named) return false;
+    // The named side may carry its section's alignment padding after the terminator.
+    const [named, literal] = a.named ? [a, b] : [b, a];
+    if (literal.bytes !== named.bytes && !named.prefixes?.includes(literal.bytes)) return false;
+    is.effective[i] = was.effective[i];
+    swapped++;
+  }
+  return swapped > 0 && hashEffectiveParts(was) === hashEffectiveParts(is);
+}
+
 export class Maintenance {
   constructor({ store, repo, project, verifier, merger, log = console }) {
     Object.assign(this, { store, repo, project, verifier, merger, log });
@@ -313,7 +341,10 @@ export class Maintenance {
         out.push({ id, file: unit, why: 'not compiled on main' });
         continue;
       }
-      if (effective(old, addressBefore) !== effective(f, addressNow, old) && !respelled(old, f)) out.push({ id, file: unit, why: 'compiled code changed' });
+      if (effective(old, addressBefore) !== effective(f, addressNow, old) && !respelled(old, f) &&
+          !sameConstantBytes(old, f, (name) => addressBefore(name) ?? byOldObject(name) ?? helper(old, null, name) ?? local(old, name) ?? callee(name), (name) => addressNow(name) ?? byOldObject(name) ?? helper(f, old, name) ?? local(f, name) ?? callee(name))) {
+        out.push({ id, file: unit, why: 'compiled code changed' });
+      }
     }
     return out;
   }

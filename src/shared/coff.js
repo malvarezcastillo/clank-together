@@ -53,6 +53,9 @@ const IMAGE_SCN_CNT_CODE = 0x00000020;
 const IMAGE_SCN_CNT_UNINITIALIZED_DATA = 0x00000080;
 const IMAGE_SCN_LNK_COMDAT = 0x00001000;
 const IMAGE_SCN_LNK_NRELOC_OVFL = 0x01000000;
+const IMAGE_SCN_CNT_INITIALIZED_DATA = 0x00000040;
+const IMAGE_SCN_MEM_READ = 0x40000000;
+const IMAGE_SCN_MEM_WRITE = 0x80000000;
 const IMAGE_SYM_DTYPE_FUNCTION = 0x20;
 
 // CodeView (C13) debug info, as /Z7 writes it into .debug$S.
@@ -247,6 +250,21 @@ export class CoffObject {
     let end = sec.size;
     for (const s of this.symbols) if (s && s.section === symbol.section && s.value > symbol.value && s.value < end) end = s.value;
     return sec.data.subarray(symbol.value, end);
+  }
+
+  /**
+   * Bytes of a named read-only constant defined in this object (`static const char kText[] =
+   * "..."`): a data symbol in a section that is neither code, writable nor zero-filled, and holds no
+   * relocations (its contents are all there is to it). Null otherwise.
+   */
+  constantData(symbol) {
+    if (!symbol || symbol.section <= 0 || (symbol.type & 0x30) === IMAGE_SYM_DTYPE_FUNCTION) return null;
+    const sec = this.section(symbol.section);
+    const flags = IMAGE_SCN_CNT_INITIALIZED_DATA | IMAGE_SCN_MEM_READ;
+    if (!sec || sec.isCode || sec.relocs.length || (sec.characteristics & (flags | IMAGE_SCN_MEM_WRITE)) !== flags || !/^\.rdata(?:\$|$)/.test(sec.name)) return null;
+    let end = sec.size;
+    for (const s of this.symbols) if (s && s.section === symbol.section && s.value > symbol.value && s.value < end) end = s.value;
+    return end > symbol.value ? sec.data.subarray(symbol.value, end) : null;
   }
 
   /** Data symbols (globals and statics) defined in this object. */
