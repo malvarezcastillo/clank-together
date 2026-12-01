@@ -644,3 +644,11 @@ test('isDeletingDestructor tells scalar deleting destructors from plain ones', (
   assert.equal(isDeletingDestructor(plain.pe, 0x1000, plain.size), false);
   assert.equal(isDeletingDestructor(deleting.pe, 0x1000, 0), false, 'unknown size');
 });
+
+test('a float global binds by its name, not the value the listing shows before it', () => {
+  const listing = parseListing(['PUBLIC\t?g_scale@@3MA\t\t; g_scale', '?g_scale@@3MA DD 03f333333r\t; 0.7\t; g_scale', 'END'].join('\r\n'));
+  assert.deepEqual(listing.data, [{ symbol: '?g_scale@@3MA', demangled: 'g_scale' }]);
+  const { annotations } = parseAnnotations(['// GLOBAL: gl_00045', 'float g_scale = 0.7f;', ''].join('\n'), FILE);
+  const { bindings } = bindAnnotations({ listing, file: FILE, annotations });
+  assert.equal(bindings.get('?g_scale@@3MA'), 'gl_00045');
+});

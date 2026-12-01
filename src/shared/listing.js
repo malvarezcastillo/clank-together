@@ -15,7 +15,9 @@ const SRC_LINE_RE = /^;\s*(\d+)\s*:(.*)$/;
 // expands to __LINE__ without spelling it on the calling line is not recognized.
 const LINE_MACRO_RE = /\b__LINE__\b/;
 const NAME_DECL_RE = /^(?:PUBLIC|EXTRN)\s+([^\s:]+)(?::\S+)?\s*(?:;\s*(.*))?$/;
-const DATA_RE = /^(\S+)\s+(?:DB|DW|DD|DQ|DT)\b.*?;\s*(.+)$/;
+// A float or double is listed with its value before the name (`DD 03f333333r ; 0.7 ; g_scale`):
+// the name is the last comment.
+const DATA_RE = /^(\S+)\s+(?:DB|DW|DD|DQ|DT)\b.*;\s*(.+)$/;
 // The byte column may wrap: the first line then ends right after the bytes (no tab, no text)
 // and a continuation line carries the rest of the bytes and the instruction.
 const INSN_RE = /^\s+([0-9a-f]{5,8})\t([0-9a-f ]+?)(?:\t+\s*(.*))?$/;
