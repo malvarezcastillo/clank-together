@@ -273,16 +273,46 @@ show_line '   Ragnarok Online reconstruction  /  Contributor setup' "$WHITE"
 show_line '  ============================================================================' "$GRAY"
 show_line ''
 
+SUDO=; [ "$(id -u)" = 0 ] || SUDO=sudo
 if ! command -v git >/dev/null 2>&1; then
   echo 'Installing Git (system package, needs sudo)...'
-  SUDO=; [ "$(id -u)" = 0 ] || SUDO=sudo
-  if command -v apt-get >/dev/null 2>&1; then $SUDO apt-get update -q && $SUDO apt-get install -y -q git
+  if command -v apt-get >/dev/null 2>&1; then $SUDO apt-get update -q </dev/null && $SUDO apt-get install -y -q git </dev/null
   elif command -v dnf >/dev/null 2>&1; then $SUDO dnf install -y git
   elif command -v pacman >/dev/null 2>&1; then $SUDO pacman -S --noconfirm git
   elif command -v zypper >/dev/null 2>&1; then $SUDO zypper install -y git
   elif command -v apk >/dev/null 2>&1; then $SUDO apk add git
   fi
   git --version || { echo 'Git could not be installed: install it with your package manager and run this line again' >&2; exit 1; }
+fi
+
+# The compilers are Windows programs: VC9 (vc90) is 32-bit, v142 64-bit, so wine needs both.
+# td toolchain install checks that each compiler really runs.
+wine_ready() {
+  command -v wine >/dev/null 2>&1 || return 1
+  if command -v dpkg >/dev/null 2>&1; then dpkg -s wine32:i386 >/dev/null 2>&1 || return 1; fi
+  return 0
+}
+install_wine() {
+  if command -v apt-get >/dev/null 2>&1; then
+    $SUDO dpkg --add-architecture i386 && $SUDO apt-get update -q && DEBIAN_FRONTEND=noninteractive $SUDO apt-get install -y -q wine wine64 wine32:i386
+  elif command -v dnf >/dev/null 2>&1; then $SUDO dnf install -y wine
+  elif command -v pacman >/dev/null 2>&1; then $SUDO pacman -S --noconfirm --needed wine
+  elif command -v zypper >/dev/null 2>&1; then $SUDO zypper install -y wine wine-32bit
+  else echo 'no supported package manager (apt, dnf, pacman, zypper) found' >&2; return 1
+  fi
+  wine_ready
+}
+wine_note=
+if [ "$ASSET" = td-linux-x64 ] && ! wine_ready; then
+  if [ -n "$SUDO" ] && ! command -v sudo >/dev/null 2>&1; then wine_note='no sudo: install wine as root'
+  elif [ -n "$SUDO" ] && ! sudo -n true 2>/dev/null && ! (exec </dev/tty) 2>/dev/null; then wine_note='sudo needs a password and there is no terminal to ask on'
+  else
+    show_line '  Wine (32- and 64-bit) is needed to run the compiler: installing it (administrator rights)' "$YELLOW"
+    [ -z "$SUDO" ] || sudo -v </dev/tty || true
+    # curl | sh: stdin is the script itself, so package managers must not read it.
+    step 'Install wine' install_wine </dev/null || wine_note='the wine install failed (see above)'
+  fi
+  [ -z "$wine_note" ] || show_line "  ⚠ Wine not installed: $wine_note. The compiler step will tell you what to install." "$YELLOW"
 fi
 
 show_line '  [1/4] Download client ...'

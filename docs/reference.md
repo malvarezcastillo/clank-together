@@ -155,6 +155,8 @@ reusing the saved token.
 
 It installs `td` (a single executable, no Node.js; git is the only other requirement), sets up the
 workspace and connects the AI (Claude Code automatically, other MCP clients via the printed settings).
+On x86-64 Linux it also installs git and 32- and 64-bit wine through the system package manager when
+they are missing (apt, dnf, pacman or zypper; it asks for the sudo password on the terminal).
 Compiling and reading the original go through the server; a local compiler (`td setup ... --toolchain`)
 and a local Ghidra (`td ghidra install` + `td ghidra download`) are optional. `td` updates itself.
 

@@ -289,7 +289,7 @@
             <p>Paste it into PowerShell (Windows) or a terminal (Linux). It installs td and the compiler, creates your workspace and connects your AI. Without a token in the line, it asks for one. Run it again any time to update or repair the installation.</p>
             <code class="cmd" data-origin>irm {origin}/install.ps1 | iex</code>
             <code class="cmd" data-origin>curl -fsSL {origin}/install.sh | sh</code>
-            <p class="hint">Workspace: <code class="ws-win">%USERPROFILE%\clank\wowdecomp</code> on Windows, <code class="ws-linux">~/clank/wowdecomp</code> on Linux (needs 32- and 64-bit wine: <code>sudo dpkg --add-architecture i386 &amp;&amp; sudo apt update &amp;&amp; sudo apt install wine wine64 wine32:i386</code>).</p></div></li>
+            <p class="hint">Workspace: <code class="ws-win">%USERPROFILE%\clank\wowdecomp</code> on Windows, <code class="ws-linux">~/clank/wowdecomp</code> on Linux. On Linux the installer also installs 32- and 64-bit wine (it asks for your sudo password); to do it yourself: <code>sudo dpkg --add-architecture i386 &amp;&amp; sudo apt update &amp;&amp; sudo apt install wine wine64 wine32:i386</code>.</p></div></li>
           <li><span class="bolt">3</span><div><strong>Open your AI in the workspace</strong>
             <p><strong>Claude Code:</strong> in a <em>new</em> terminal:</p>
             <code class="cmd" id="open-win">cd $HOME\clank\wowdecomp; claude</code>
