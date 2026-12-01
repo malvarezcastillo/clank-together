@@ -115,6 +115,26 @@ if (-not (Get-Command git -ErrorAction SilentlyContinue)) {
   }
 }
 
+# Python 3.11+ for the standalone builds (rodecomp scripts/exe, rodecomp-plugins scripts/build.py); td does
+# not need it. The Microsoft Store "python" stub opens the Store instead of running, so the version is checked.
+function Test-Python { try { (& python -c 'import sys; print(sys.version_info >= (3, 11))' 2>$null) -eq 'True' } catch { $false } }
+if (-not (Test-Python)) {
+  Show-Line '  Installing Python 3.13 (for building the game and plugins; no administrator rights required) ...' Yellow
+  $pyInstaller = Join-Path ([IO.Path]::GetTempPath()) ('clank-python-' + [guid]::NewGuid().ToString('N') + '.exe')
+  try {
+    Invoke-WebRequest 'https://www.python.org/ftp/python/3.13.13/python-3.13.13-amd64.exe' -OutFile $pyInstaller -UseBasicParsing
+    if ((Get-FileHash $pyInstaller -Algorithm SHA256).Hash.ToLower() -ne '3c9c81d80f91c002ced86d645422d81432c68c7d9b6b0e974768ca2e449a4d00') { throw 'Python download failed its checksum check' }
+    $py = Start-Process -FilePath $pyInstaller -ArgumentList '/quiet', 'InstallAllUsers=0', 'PrependPath=1', 'Include_launcher=0', 'Include_test=0', 'Include_doc=0' -Wait -PassThru
+    if ($py.ExitCode -ne 0) { throw "the Python installer exited with code $($py.ExitCode)" }
+    $env:Path = [Environment]::GetEnvironmentVariable('Path', 'User') + ';' + [Environment]::GetEnvironmentVariable('Path', 'Machine')
+    if (Test-Python) { Show-Line '  ✅ Python installed' Green } else { throw 'python 3.11+ is still not on PATH' }
+  } catch {
+    Show-Line "  ⚠ Python not installed ($($_.Exception.Message)). Building the game or plugins needs Python 3.11+: https://www.python.org/downloads/" Yellow
+  } finally {
+    if (Test-Path -LiteralPath $pyInstaller) { Remove-Item -LiteralPath $pyInstaller -ErrorAction SilentlyContinue }
+  }
+}
+
 Show-Line '  [1/4] Download client ...'
 $exe = Join-Path $bin 'td.exe'
 Invoke-WebRequest "$server/download/td-windows-x64.exe" -OutFile "$exe.part" -UseBasicParsing
@@ -334,6 +354,20 @@ if ! command -v git >/dev/null 2>&1; then
   elif command -v apk >/dev/null 2>&1; then $SUDO apk add git
   fi
   git --version || { echo 'Git could not be installed: install it with your package manager and run this line again' >&2; exit 1; }
+fi
+
+# Python 3.11+ for the standalone builds (rodecomp scripts/exe, rodecomp-plugins scripts/build.py); td does
+# not need it, so a failed install only warns.
+python_ready() { python3 -c 'import sys; sys.exit(sys.version_info < (3, 11))' 2>/dev/null; }
+if ! python_ready; then
+  echo 'Installing Python 3 (system package, for building the game and plugins)...'
+  if command -v apt-get >/dev/null 2>&1; then $SUDO apt-get install -y -q python3 </dev/null || { $SUDO apt-get update -q </dev/null && $SUDO apt-get install -y -q python3 </dev/null; }
+  elif command -v dnf >/dev/null 2>&1; then $SUDO dnf install -y python3 </dev/null
+  elif command -v pacman >/dev/null 2>&1; then $SUDO pacman -S --noconfirm --needed python </dev/null
+  elif command -v zypper >/dev/null 2>&1; then $SUDO zypper install -y python311 </dev/null
+  elif command -v apk >/dev/null 2>&1; then $SUDO apk add python3 </dev/null
+  fi
+  python_ready || show_line '  ⚠ Python 3.11+ not installed: building the game or plugins needs it (https://www.python.org/downloads/)' "$YELLOW"
 fi
 
 # The compilers are Windows programs: VC9 (vc90) is 32-bit, v142 64-bit, so wine needs both.
