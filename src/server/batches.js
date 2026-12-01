@@ -41,7 +41,7 @@ export function returnBatch(store, batchId, reason) {
   }
   store.run(`UPDATE batches SET state = 'returned', result_json = json_set(COALESCE(result_json, '{}'), '$.returned', ?) WHERE id = ?`, reason, batchId);
   dropMergeData(store, batchId);
-  store.event('batch_returned', b.user_id, { batch: batchId, reason });
+  store.event('batch_returned', b.user_id, { batch: batchId, functions: pending.length, reason });
 }
 
 // What only a merge needs (the verification's compile, the merged files): a returned batch never

@@ -692,6 +692,7 @@ const FEED = {
     e.state === 'merged'
       ? ['🔩', `maintenance batch #${e.batch} by ${e.user} landed on main (${e.commit})`]
       : ['↩️', `maintenance batch #${e.batch} by ${e.user} went back`],
+  batch_returned: (e) => ['↩️', `batch #${e.batch} by ${e.user} went back${e.functions ? ` (${e.functions} function${e.functions === 1 ? '' : 's'})` : ''}`],
 };
 const shortPath = (p) => (p ? p.split('/').slice(-2).join('/') : '?');
 
