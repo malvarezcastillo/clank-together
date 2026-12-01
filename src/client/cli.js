@@ -6,6 +6,7 @@ import path from 'node:path';
 import { spawnSync } from 'node:child_process';
 import { parseArgs } from 'node:util';
 import { Workspace } from './workspace.js';
+import { Api } from './api.js';
 import * as ops from './ops.js';
 import * as ghidra from './ghidra.js';
 import { startMcp } from './mcp.js';
@@ -400,10 +401,19 @@ connect your AI with:  td connect --workspace "${ws.dir}"`);
     case 'config': {
       // td config                    show settings (token hidden)
       // td config <key> <value>      set one, e.g. `td config ghidraHome D:\ghidra_12.2_PUBLIC`
+      // td config token <token>      add or replace the API token (checked with the server)
       const [key, value] = args;
-      const SETTABLE = ['ghidraHome', 'server'];
+      const SETTABLE = ['ghidraHome', 'server', 'token'];
       if (!key) return print({ ...ws.config, token: ws.config.token ? '(set)' : null });
       if (!SETTABLE.includes(key)) throw new Error(`settable keys: ${SETTABLE.join(', ')}`);
+      if (key === 'token') {
+        if (!value) throw new Error('usage: td config token <API token from the website>');
+        const me = await new Api(ws.config.server, value).get('/api/me');
+        ws.config.token = value;
+        ws.config.user = me.name;
+        ws.save();
+        return print(`token saved: you take part as ${me.name} (${me.role}). Restart your AI session so its MCP server picks it up.`);
+      }
       ws.config[key] = value;
       ws.save();
       return print(`${key} = ${value}`);

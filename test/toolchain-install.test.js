@@ -64,10 +64,11 @@ test('td toolchain install: the default compiler and every extra one, keeping ot
   fs.writeFileSync(path.join(dir, 'data/decomp.json'), JSON.stringify({ toolchain: 'kit', compileCommands: 'data/compile.json' }));
   fs.writeFileSync(path.join(dir, 'data/compile.json'), JSON.stringify({
     compiler: '${TC}/bin/cl.exe',
+    env: { INCLUDE: '${TC}\\include' },
     shapes: [[]],
     units: {},
     shapeToolchains: { 0: 'kit-vc90', 1: 'kit-missing' },
-    toolchains: { 'kit-vc90': { compiler: '${TC}/VC/bin/cl.exe' } },
+    toolchains: { 'kit-vc90': { compiler: '${TC}/VC/bin/cl.exe', env: { INCLUDE: '${TC}\\VC\\include' } } },
   }));
   fs.writeFileSync(path.join(dir, 'data/toolchain.lock.json'), JSON.stringify({ 'kit-vc90': { clSha256: sha256('vc9') } }));
   fs.mkdirSync(path.join(dir, '.td'));
@@ -77,7 +78,8 @@ test('td toolchain install: the default compiler and every extra one, keeping ot
   const { Workspace } = await import('../src/client/workspace.js');
   const { toolchainInstall } = await import('../src/client/ops.js');
   const ws = new Workspace(dir);
-  const result = await toolchainInstall(ws, { log: () => {} });
+  const smoked = [];
+  const result = await toolchainInstall(ws, { log: () => {}, smoke: async (name, runner, env) => smoked.push([name, runner.clPath, env.INCLUDE]) });
 
   const runners = JSON.parse(fs.readFileSync(path.join(dir, '.td/config.json'), 'utf8')).runners;
   assert.deepEqual(runners.elsewhere, kept, 'a runner it does not install stays');
@@ -85,6 +87,16 @@ test('td toolchain install: the default compiler and every extra one, keeping ot
   assert.equal(fs.readFileSync(runners['kit-vc90'].clPath, 'utf8'), 'vc9');
   assert.equal(result.toolchains['kit-vc90'].matchesLock, true);
   assert.deepEqual(result.missing, ['kit-missing'], 'a toolchain the server has no package for is reported');
+  assert.deepEqual(smoked, [
+    ['kit', runners.kit.clPath, '${TC}\\include'],
+    ['kit-vc90', runners['kit-vc90'].clPath, '${TC}\\VC\\include'],
+  ], 'every installed kit is test-compiled with its own include environment');
+
+  // A kit that cannot compile fails the install, naming the kit.
+  await assert.rejects(
+    toolchainInstall(new Workspace(dir), { log: () => {}, smoke: async (name) => { if (name === 'kit-vc90') throw new Error(`the ${name} compiler is installed but a test compile failed`); } }),
+    /kit-vc90 compiler is installed but a test compile failed/,
+  );
 });
 
 // A minimal PE header: PE32 (32-bit) or PE32+ (64-bit) optional header magic.
@@ -146,5 +158,5 @@ test('td toolchain install on Linux: a 32-bit compiler that wine cannot run asks
 
   const { Workspace } = await import('../src/client/workspace.js');
   const { toolchainInstall } = await import('../src/client/ops.js');
-  await assert.rejects(toolchainInstall(new Workspace(dir), { log: () => {} }), /kit-vc90 compiler is a 32-bit Windows program.*wine32:i386/);
+  await assert.rejects(toolchainInstall(new Workspace(dir), { log: () => {}, smoke: async () => {} }), /kit-vc90 compiler is a 32-bit Windows program.*wine32:i386/);
 });

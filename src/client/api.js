@@ -26,7 +26,10 @@ export class Api {
       data = { error: text };
     }
     if (!res.ok) {
-      const e = new Error(`${res.status} ${data.error ?? res.statusText}`);
+      const noToken = res.status === 401 && !this.token;
+      const e = new Error(noToken
+        ? `this workspace has no API token, so it can compile but not take part (claim, submit, review). Create a token under Account on ${this.server}, then run: td config token <token>`
+        : `${res.status} ${data.error ?? res.statusText}`);
       e.status = res.status;
       e.details = data.details;
       throw e;

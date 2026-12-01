@@ -88,6 +88,9 @@ export const DEFAULT_CONFIG = {
   ghidraHome: null,
   ghidraRefreshMinutes: 30,
   distributeTarget: false,
+  // Who may download the compiler packages: "contributors" (approved accounts) or true (anyone,
+  // so installs without an API token can compile the existing source).
+  distributeToolchain: 'contributors',
   gitCloneUrl: null,
   gitWebUrl: null,
   keepJobDirs: false,
@@ -943,10 +946,13 @@ export function createApp(ctx) {
     return ctx.regions.release(user, { kind: body.kind ?? 'unit', key: String(body.key ?? '') });
   });
 
-  // --- the compilers for local checks: only for approved accounts (the Microsoft files are not for
-  // the public). The maintainer puts the default one at <data>/toolchain/toolchain.tar.gz and each
-  // extra one a project's compile.json shapeToolchains names at <data>/toolchain/<name>/toolchain.tar.gz
-  // (td-server toolchain pack [--name N]).
+  // --- the compilers for local checks: for approved accounts unless distributeToolchain is true
+  // (then anyone, e.g. installs without an API token that only compile). The maintainer puts the
+  // default one at <data>/toolchain/toolchain.tar.gz and each extra one a project's compile.json
+  // shapeToolchains names at <data>/toolchain/<name>/toolchain.tar.gz (td-server toolchain pack [--name N]).
+  const toolchainAuth = (req) => {
+    if (config.distributeToolchain !== true) auth(req);
+  };
 
   const toolchainDir = (name) => (name && name !== project.toolchain ? path.join(config.dataDir, 'toolchain', name) : path.join(config.dataDir, 'toolchain'));
   const packageMeta = (name) => {
@@ -956,7 +962,7 @@ export function createApp(ctx) {
   };
   const extraToolchains = () => [...new Set(Object.values(project.compile?.shapeToolchains ?? {}))].filter((name) => name !== project.toolchain);
   router.on('GET', '/api/toolchain', ({ req }) => {
-    auth(req);
+    toolchainAuth(req);
     const meta = packageMeta(null);
     if (!meta) return { available: false, note: 'no compiler package on this server yet; ask a maintainer' };
     const extra = extraToolchains()
@@ -968,7 +974,7 @@ export function createApp(ctx) {
     return { available: true, ...meta, toolchain: project.toolchain, compiler: project.compile?.compiler ?? null, extra };
   });
   router.on('GET', '/api/toolchain/download', ({ req, res, query }) => {
-    auth(req);
+    toolchainAuth(req);
     const name = query.get('name');
     if (name && name !== project.toolchain && !extraToolchains().includes(name)) throw new HttpError(404, `no toolchain ${name} in this project`);
     const f = path.join(toolchainDir(name), 'toolchain.tar.gz');

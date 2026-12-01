@@ -1957,7 +1957,16 @@ test('compiler packages: the default one and each extra toolchain the project co
     assert.deepEqual(await download(''), [200, 'default']);
     assert.deepEqual(await download('?name=kit-vc90'), [200, 'vc90']);
     assert.equal((await download('?name=..%2F..%2Fserver.json'))[0], 404, 'only toolchains the project names');
+
+    // Without an account: refused by default, served when distributeToolchain is true.
+    assert.equal((await fetch(`${base}/api/toolchain`)).status, 401);
+    assert.equal((await fetch(`${base}/api/toolchain/download`)).status, 401);
+    ctx.config.distributeToolchain = true;
+    assert.equal((await call('GET', '/api/toolchain')).body.available, true);
+    const anon = await fetch(`${base}/api/toolchain/download?name=kit-vc90`);
+    assert.deepEqual([anon.status, await anon.text()], [200, 'vc90']);
   } finally {
+    ctx.config.distributeToolchain = 'contributors';
     project.compile = saved;
     fs.rmSync(root, { recursive: true, force: true });
   }

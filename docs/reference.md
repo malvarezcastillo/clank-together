@@ -153,6 +153,13 @@ Rerunning it over an existing or partial installation updates td, fast-forwards 
 refreshes the target and symbols, reinstalls missing compilers and re-registers the AI connection,
 reusing the saved token.
 
+The token is optional: pressing Enter at the prompt (or running without a terminal and without
+`TD_TOKEN`) installs a **compile-only** workspace. It builds and checks the existing source locally;
+claiming, submitting and reviewing need a token, added later with `td config token <token>`
+(checked with the server). Compile-only installs need the server to serve the compiler packages
+without an account: `"distributeToolchain": true` in `server.json` (default `"contributors"`, approved
+accounts only; the packages hold Microsoft compiler files, so publishing them is the operator's call).
+
 It installs `td` (a single executable, no Node.js; git is the only other requirement), sets up the
 workspace and connects the AI (Claude Code automatically, other MCP clients via the printed settings).
 On x86-64 Linux it also installs git and 32- and 64-bit wine through the system package manager when

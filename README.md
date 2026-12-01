@@ -40,6 +40,10 @@ curl -fsSL https://clank.rodecomp.online/install.sh | sh    # Linux
 
 Run the same line again to update or repair an installation; it reuses the saved token.
 
+No token yet? Press Enter at the prompt: the install continues in **compile-only** mode, where your
+AI can build and check the existing source but cannot claim, submit or review. Add a token later
+with `td config token <token>` in the workspace.
+
 This installs `td` (a single executable; you only need git besides) and connects it to your AI
 (Claude Code is set up automatically, other MCP clients get the settings printed).
 You don't need a compiler or Ghidra: the server does that for you.

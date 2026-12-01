@@ -35,13 +35,16 @@ export async function setup({ server, dir, token, exe, runner, vc, sdk, image, t
   const abs = path.resolve(dir);
   const existing = new Workspace(abs);
   const useToken = token ?? existing.config.token;
-  if (!useToken) {
-    throw new Error(`pass --token <API token>. Register at ${server}, wait for an admin to approve you, then create a token under "Account"`);
+  // Without a token the workspace is compile-only: it builds and checks the existing source but
+  // cannot claim, submit or review (td config token <token> adds one later).
+  let me = null;
+  if (useToken) {
+    // Check the token first: the target download may be limited to approved contributors.
+    me = await new Api(server, useToken).get('/api/me');
+    log(`authenticated as ${me.name} (${me.role})`);
+  } else {
+    log(`no API token: compile-only workspace (it cannot claim or submit work). To contribute, create a token under Account on ${server} and run: td config token <token>`);
   }
-  // Check the token first: the target download may be limited to approved contributors.
-  const authed = new Api(server, useToken);
-  const me = await authed.get('/api/me');
-  log(`authenticated as ${me.name} (${me.role})`);
 
   if (!fs.existsSync(path.join(abs, '.git'))) {
     log(`cloning ${info.git} into ${abs}`);
@@ -53,8 +56,10 @@ export async function setup({ server, dir, token, exe, runner, vc, sdk, image, t
   const ws = new Workspace(abs);
   ws.config.server = server.replace(/\/+$/, '');
   rememberServer(ws.config.server);
-  ws.config.token = useToken;
-  ws.config.user = me.name;
+  if (useToken) {
+    ws.config.token = useToken;
+    ws.config.user = me.name;
+  }
   fs.mkdirSync(ws.tdDir, { recursive: true });
   ensureIgnored(ws);
 
@@ -277,11 +282,14 @@ export async function check(ws, files, { wait = true, includers = false } = {}) 
   const runners = ws.config.runners;
   if (!Object.values(runners ?? {}).some((r) => r && r.type !== 'remote')) {
     if (ws.config.remoteChecks) return remoteCheck(ws, targets, { wait, explicit });
-    throw new Error('no local compiler set up: run "td toolchain install" once (it downloads the compiler from the server, for approved accounts), then check again. The server only compiles submissions.');
+    throw new Error('no local compiler set up: run "td toolchain install" once (it downloads the compiler from the server), then check again. The server only compiles submissions.');
   }
   const units = new Set(targets.filter(isUnit));
   const headers = targets.filter((f) => !isUnit(f) && /\.(h|hpp|inl)$/i.test(f));
-  if (headers.length) {
+  if (headers.length && !ws.config.token) {
+    // Which units include a header is the server's index, for accounts only.
+    if (!units.size) throw new Error(`without an API token td cannot look up which .cpp files include ${headers.join(', ')}: name the .cpp files to compile`);
+  } else if (headers.length) {
     const { includers: map } = await api(ws).post('/api/includers', { headers });
     for (const list of Object.values(map)) {
       // Without includers: one unit per header, enough to see it compile and what it expands to.
@@ -506,9 +514,10 @@ export function releaseRegion(ws, { kind = 'unit', key }) {
  * Downloads the compiler packages from the server (approved accounts only): the project's default
  * toolchain and every extra one the project compiles some units with (compile.json
  * shapeToolchains). Each is unpacked into ~/.clank/toolchains/<hash> (shared by every workspace)
- * and becomes this workspace's runner of that name; other runners stay as they are.
+ * and becomes this workspace's runner of that name; other runners stay as they are. Each kit
+ * then test-compiles a small file (`smoke`: the check, replaceable in tests).
  */
-export async function toolchainInstall(ws, { log = console.log } = {}) {
+export async function toolchainInstall(ws, { log = console.log, smoke = smokeCompile } = {}) {
   const meta = await api(ws).get('/api/toolchain');
   if (!meta.available) throw new Error(meta.note ?? 'the server has no compiler package');
   if (os.platform() !== 'win32') {
@@ -531,6 +540,9 @@ export async function toolchainInstall(ws, { log = console.log } = {}) {
     const root = await fetchToolchain(ws, pkg, log);
     ws.config.runners = { ...ws.config.runners, [pkg.name]: runnerConfig({ toolchain: root, project: ws.project, compiler: pkg.compiler }) };
     if (ws.config.runners[pkg.name].type === 'wine') checkWineRuns(pkg.name, ws.config.runners[pkg.name].clPath);
+    const kitEnv = pkg.name === ws.project.toolchain ? ws.project.compile?.env : ws.project.compile?.toolchains?.[pkg.name]?.env;
+    log(`test-compiling with ${pkg.name}`);
+    await smoke(pkg.name, ws.config.runners[pkg.name], kitEnv);
     const clSha256 = sha256File(ws.config.runners[pkg.name].clPath);
     installed[pkg.name] = { root, matchesLock: !lock[pkg.name]?.clSha256 || lock[pkg.name].clSha256 === clSha256 };
   }
@@ -566,6 +578,34 @@ function checkWineRuns(name, clPath) {
   throw new Error(pe.is64
     ? `the ${name} compiler does not run under wine: check your wine install (${WINE_INSTALL}), then run td toolchain install again`
     : `the ${name} compiler is a 32-bit Windows program and your wine cannot run 32-bit programs: install 32-bit wine (${WINE_INSTALL}), then run td toolchain install again`);
+}
+
+// Needs the compiler, its C++ library headers and the Windows SDK headers of the kit.
+const SMOKE_SOURCE = '#include <windows.h>\n#include <string>\nint td_smoke(const char *s) { std::string t(s); return (int)t.size() + (int)GetLastError(); }\n';
+
+/**
+ * Compiles a small C++ file with a freshly installed kit, its include environment from
+ * compile.json and the runner it will use: proves cl.exe runs and finds its headers, before
+ * the first td_check depends on it.
+ */
+async function smokeCompile(name, runner, kitEnv) {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'td-smoke-'));
+  try {
+    fs.writeFileSync(path.join(dir, 'smoke.cpp'), SMOKE_SOURCE);
+    const wine = runner.type === 'wine';
+    const at = (f) => (wine ? 'Z:' + path.posix.join(dir, f).replace(/\//g, '\\') : path.join(dir, f));
+    const roots = { src: at('').replace(/[\\/]$/, ''), tc: runner.toolchainRoot };
+    const env = { ...process.env, ...runner.env, ...Object.fromEntries(Object.entries(kitEnv ?? {}).map(([k, v]) => [k, fillPlaceholders(v, roots)])) };
+    const args = ['/nologo', '/TP', '/EHsc', '/c', `/Fo${at('smoke.obj')}`, at('smoke.cpp')];
+    const [cmd, pre] = wine ? [runner.wine ?? 'wine', [runner.clPath]] : [runner.clPath, []];
+    const r = await run(cmd, [...pre, ...args], { env, cwd: dir, timeoutMs: 300_000 });
+    if (r.code !== 0 || !fs.existsSync(path.join(dir, 'smoke.obj'))) {
+      const output = (r.output ?? '').trim().split(/\r?\n/).slice(-15).join('\n');
+      throw new Error(`the ${name} compiler is installed but a test compile failed${r.timedOut ? ' (timed out)' : ''}:\n${output}\nRun td toolchain install again; if it keeps failing, ask a maintainer and include this output`);
+    }
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
 }
 
 /** One package (`pkg` from /api/toolchain), downloaded and unpacked once per hash; its root folder. */

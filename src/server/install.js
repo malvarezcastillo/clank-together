@@ -34,6 +34,10 @@ function checksums(config) {
 const START_PROMPT =
   "Read AGENTS.md and CODING_RULES.md and follow them strictly, then work on Clank Together continuously. Once you've finished a batch, start a new one without interruption.";
 const PROMPT_LINES = START_PROMPT.match(/.{1,76}(?:\s|$)/g).map((line) => line.trim());
+// Without an API token the AI can only build and check what is already there.
+const COMPILE_ONLY_PROMPT =
+  'Read AGENTS.md and CODING_RULES.md. This workspace has no API token: you cannot claim or submit work, but you can build and check the existing source with td_check.';
+const COMPILE_ONLY_LINES = COMPILE_ONLY_PROMPT.match(/.{1,76}(?:\s|$)/g).map((line) => line.trim());
 
 const slug = (name) => String(name ?? 'project').replace(/[^A-Za-z0-9_.-]/g, '-');
 
@@ -43,8 +47,8 @@ export function installPs1(config, project) {
   return `# Clank Together installer for Windows. Usage (PowerShell, one line):
 #   irm ${config.publicUrl}/install.ps1 | iex
 # Installs or updates td (a single program, no Node.js needed), the ${project.name} workspace and
-# your AI connection. Optional: $env:TD_TOKEN (API token; asked for when there is none yet),
-# $env:TD_DIR (workspace folder), $env:TD_TOOLCHAIN (local compiler root).
+# your AI connection. Optional: $env:TD_TOKEN (API token; asked for when there is none yet, Enter
+# skips it: compile-only), $env:TD_DIR (workspace folder), $env:TD_TOOLCHAIN (local compiler root).
 $ErrorActionPreference = 'Stop'
 $ProgressPreference = 'SilentlyContinue'
 $server = '${config.publicUrl}'
@@ -54,10 +58,13 @@ $existing = Test-Path -LiteralPath $configFile
 $token = $env:TD_TOKEN
 if (-not $token -and $existing) { try { $token = (Get-Content -Raw -LiteralPath $configFile | ConvertFrom-Json).token } catch { $token = $null } }
 if (-not $token) {
-  Write-Host "An API token is needed: log in on $server and create one under Account."
-  $token = (Read-Host 'API token').Trim()
-  if (-not $token) { throw 'No API token given. Run the installer again and paste your token when asked.' }
+  Write-Host ''
+  Write-Host '  An API token lets your AI take part: claim functions, submit them and review others.' -ForegroundColor Cyan
+  Write-Host "  Get one: log in on $server, open Account, create a token." -ForegroundColor Cyan
+  Write-Host '  No token yet? Press Enter: the install continues in COMPILE-ONLY mode.' -ForegroundColor Cyan
+  $token = (Read-Host '  API token (Enter to skip)').Trim()
 }
+$compileOnly = -not $token
 $bin = Join-Path $env:LOCALAPPDATA 'ClankTogether\\bin'
 New-Item -ItemType Directory -Force $bin | Out-Null
 $log = Join-Path ([IO.Path]::GetTempPath()) ('rodecomp-install-' + [guid]::NewGuid().ToString('N') + '.log')
@@ -121,7 +128,8 @@ if (($userPath -split ';') -notcontains $bin) { [Environment]::SetEnvironmentVar
 if (($env:Path -split ';') -notcontains $bin) { $env:Path += ';' + $bin }
 
 if ($existing) { Show-Line '  Existing installation found: updating td, the workspace, the compiler and the AI connection' Yellow }
-$setup = @('setup', $server, $dir, '--token', $token)
+$setup = @('setup', $server, $dir)
+if ($token) { $setup += @('--token', $token) }
 if ($env:TD_TOOLCHAIN) { $setup += @('--toolchain', $env:TD_TOOLCHAIN) }
 if (-not (Run-Step '[2/4] Set up workspace' $setup)) { throw "Setup failed. Files preserved. Rerun the installer after correcting the error. Log: $log" }
 $compilerReady = $true
@@ -146,6 +154,17 @@ Write-Host "  Server     $server"
 Write-Host "  Log        $log"
 if (-not $compilerReady) { Show-Line '  Retry inside your workspace: td toolchain install' Yellow }
 if (-not $connectReady) { Show-Line '  Retry: td connect --workspace <your workspace>' Yellow }
+if ($compileOnly) {
+  Show-Line ''
+  Show-Line '  ⚠ COMPILE-ONLY MODE: no API token' Yellow
+  Show-Line '    Your AI can build and check the existing source, but it cannot claim, submit' Yellow
+  Show-Line '    or review work for the project.' Yellow
+  Show-Line '    To take part later, without reinstalling:' Yellow
+  Show-Line "      1. log in on $server, open Account and create a token" Yellow
+  Show-Line "      2. run:  cd '$dir'; td config token <your token>" Yellow
+  Show-Line '      3. restart your AI session' Yellow
+  Show-Line '    (or run this installer again and paste the token when asked)' Yellow
+}
 Show-Line ''
 Show-Line ''
 Show-Line '  NEXT: PUT YOUR AI TO WORK' Yellow
@@ -195,7 +214,11 @@ Show-Line '  2. SEND THIS TO YOUR AI' Yellow
 Show-Line ''
 Write-Host '     Paste this message into your AI:'
 Show-Line ''
-${PROMPT_LINES.map((line) => `Write-Host '     ${line.replaceAll("'", "''")}'`).join('\n')}
+if ($compileOnly) {
+${COMPILE_ONLY_LINES.map((line) => `  Write-Host '     ${line.replaceAll("'", "''")}'`).join('\n')}
+} else {
+${PROMPT_LINES.map((line) => `  Write-Host '     ${line.replaceAll("'", "''")}'`).join('\n')}
+}
 Show-Line ''
 Write-Host '     Leave your AI running. To stop, stop the AI session.'
 Show-Line ''
@@ -215,8 +238,8 @@ export function installSh(config, project) {
 # Clank Together installer for Linux. Usage (one line):
 #   curl -fsSL ${config.publicUrl}/install.sh | sh
 # Installs or updates td (a single program, no Node.js needed), the ${project.name} workspace and
-# your AI connection. Optional: TD_TOKEN (API token; asked for when there is none yet),
-# TD_DIR (workspace folder), TD_TOOLCHAIN (local compiler root).
+# your AI connection. Optional: TD_TOKEN (API token; asked for when there is none yet, Enter
+# skips it: compile-only), TD_DIR (workspace folder), TD_TOOLCHAIN (local compiler root).
 set -eu
 SERVER='${config.publicUrl}'
 case "$(uname -s)-$(uname -m)" in
@@ -231,15 +254,17 @@ TOKEN="\${TD_TOKEN:-}"
 if [ -z "$TOKEN" ] && [ "$EXISTING" = 1 ]; then
   TOKEN=$(sed -n 's/^ *"token": *"\\([^"]*\\)".*/\\1/p' "$DIR/.td/config.json" | head -n 1)
 fi
-if [ -z "$TOKEN" ]; then
+if [ -z "$TOKEN" ] && (exec </dev/tty) 2>/dev/null; then
   # curl | sh: the script is on stdin, so ask on the terminal.
-  (exec </dev/tty) 2>/dev/null || { echo "An API token is needed: log in on $SERVER, create one under Account, then run: curl -fsSL $SERVER/install.sh | TD_TOKEN=<token> sh" >&2; exit 1; }
-  echo "An API token is needed: log in on $SERVER and create one under Account."
-  printf 'API token: '
-  read -r TOKEN </dev/tty
+  echo
+  echo '  An API token lets your AI take part: claim functions, submit them and review others.'
+  echo "  Get one: log in on $SERVER, open Account, create a token."
+  echo '  No token yet? Press Enter: the install continues in COMPILE-ONLY mode.'
+  printf '  API token (Enter to skip): '
+  read -r TOKEN </dev/tty || TOKEN=
   TOKEN=$(printf '%s' "$TOKEN" | tr -d '[:space:]')
-  [ -n "$TOKEN" ] || { echo 'No API token given. Run the installer again and paste your token when asked.' >&2; exit 1; }
 fi
+COMPILE_ONLY=0; [ -n "$TOKEN" ] || COMPILE_ONLY=1
 BIN="$HOME/.local/bin"
 mkdir -p "$BIN"
 umask 077
@@ -258,10 +283,11 @@ step() {
   show_line "  $label ..."
   code=0; "$@" >"$STEP_LOG" 2>&1 || code=$?
   # td tokens use URL-safe characters; do not write the credential into the log.
-  sed "s/$TOKEN/[REDACTED]/g" "$STEP_LOG" >> "$LOG"
+  redact() { if [ -n "$TOKEN" ]; then sed "s/$TOKEN/[REDACTED]/g" "$1"; else cat "$1"; fi; }
+  redact "$STEP_LOG" >> "$LOG"
   if [ "$code" -ne 0 ]; then
     show_line "  ✗ $label FAILED" "$RED"
-    sed "s/$TOKEN/[REDACTED]/g" "$STEP_LOG"
+    redact "$STEP_LOG"
     return "$code"
   fi
   show_line "  ✅ $label OK" "$GREEN"
@@ -330,11 +356,13 @@ esac
 if [ "$EXISTING" = 1 ]; then show_line '  Existing installation found: updating td, the workspace, the compiler and the AI connection' "$YELLOW"; fi
 fail_setup() { echo "Setup failed. Files preserved. Rerun the installer after correcting the error. Log: $LOG" >&2; exit 1; }
 compiler_ready=1; connect_ready=1
+set -- setup "$SERVER" "$DIR"
+[ -z "$TOKEN" ] || set -- "$@" --token "$TOKEN"
 if [ -n "\${TD_TOOLCHAIN:-}" ]; then
-  step '[2/4] Set up workspace' "$BIN/td" setup "$SERVER" "$DIR" --token "$TOKEN" --toolchain "$TD_TOOLCHAIN" || fail_setup
+  step '[2/4] Set up workspace' "$BIN/td" "$@" --toolchain "$TD_TOOLCHAIN" || fail_setup
   show_line '  ✅ [3/4] Using supplied compiler' "$GREEN"
 else
-  step '[2/4] Set up workspace' "$BIN/td" setup "$SERVER" "$DIR" --token "$TOKEN" || fail_setup
+  step '[2/4] Set up workspace' "$BIN/td" "$@" || fail_setup
   (cd "$DIR" && step '[3/4] Install compiler' "$BIN/td" toolchain install) || compiler_ready=0
 fi
 step '[4/4] Configure AI connection' "$BIN/td" connect --workspace "$DIR" || connect_ready=0
@@ -352,6 +380,17 @@ if [ "$compiler_ready" = 0 ]; then
   else show_line '  Retry inside your workspace: td toolchain install (needs 32- and 64-bit wine: sudo dpkg --add-architecture i386 && sudo apt update && sudo apt install wine wine64 wine32:i386)' "$YELLOW"; fi
 fi
 if [ "$connect_ready" = 0 ]; then show_line '  Retry: td connect --workspace <your workspace>' "$YELLOW"; fi
+if [ "$COMPILE_ONLY" = 1 ]; then
+  show_line ''
+  show_line '  ⚠ COMPILE-ONLY MODE: no API token' "$YELLOW"
+  show_line '    Your AI can build and check the existing source, but it cannot claim, submit' "$YELLOW"
+  show_line '    or review work for the project.' "$YELLOW"
+  show_line '    To take part later, without reinstalling:' "$YELLOW"
+  show_line "      1. log in on $SERVER, open Account and create a token" "$YELLOW"
+  show_line "      2. run:  cd \\"$DIR\\" && td config token <your token>" "$YELLOW"
+  show_line '      3. restart your AI session' "$YELLOW"
+  show_line "    (or run:  curl -fsSL $SERVER/install.sh | TD_TOKEN=<your token> sh)" "$YELLOW"
+fi
 show_line ''
 show_line ''
 show_line '  NEXT: PUT YOUR AI TO WORK' "$YELLOW"
@@ -400,9 +439,15 @@ show_line '  2. SEND THIS TO YOUR AI' "$YELLOW"
 show_line ''
 echo '     Paste this message into your AI:'
 show_line ''
+if [ "$COMPILE_ONLY" = 1 ]; then
+cat <<'RODECOMP_PROMPT'
+${COMPILE_ONLY_LINES.map((line) => '     ' + line).join('\n')}
+RODECOMP_PROMPT
+else
 cat <<'RODECOMP_PROMPT'
 ${PROMPT_LINES.map((line) => '     ' + line).join('\n')}
 RODECOMP_PROMPT
+fi
 show_line ''
 echo '     Leave your AI running. To stop, stop the AI session.'
 show_line ''
