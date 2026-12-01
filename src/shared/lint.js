@@ -329,14 +329,20 @@ export function lintSubmission(files, { allowedPaths, limits = {}, allowedPragma
 /**
  * Checks preprocessed output (cl /P), so macros cannot hide banned constructs.
  * Only text that originates from project files is checked; compiler headers are trusted.
+ * The one __pragma a trusted header macro leaves in project code is the UCRT _malloca's analyzer
+ * suppression (malloc.h: `__pragma(warning(suppress: 6255 6386))`); it is removed before checking,
+ * so source can call _malloca. Any other __pragma, including that text written by hand, is still
+ * caught by the source lint of the file itself.
  */
+const MALLOCA_SUPPRESSION_RE = /__pragma\(warning\(suppress: 6255 6386\)\)/g;
 export function lintPreprocessed(text, isProjectFile) {
   const errors = [];
   let current = null;
   let chunk = [];
   const flush = () => {
     if (current && isProjectFile(current) && chunk.length) {
-      for (const e of lintSource(current, chunk.join('\n'), { allowedPragmas: DEFAULT_PRAGMAS.concat(['comment']), maxInitializerNumbers: Infinity })) {
+      const code = chunk.join('\n').replace(MALLOCA_SUPPRESSION_RE, '');
+      for (const e of lintSource(current, code, { allowedPragmas: DEFAULT_PRAGMAS.concat(['comment']), maxInitializerNumbers: Infinity })) {
         if (e.message.startsWith('#include') || e.message.includes('#line')) continue;
         errors.push({ ...e, line: null, message: `after preprocessing: ${e.message}` });
       }

@@ -160,6 +160,15 @@ test('preprocessed output catches asm hidden behind macros, ignoring compiler he
   assert.match(errors[0].file, /player\.cpp/);
 });
 
+test('the UCRT _malloca expansion passes; other __pragma in project code does not', () => {
+  const malloca = '__pragma(warning(suppress: 6255 6386)) (_MallocaComputeSize(n) != 0 ? 0 : 0)';
+  const pre = (code) => ['#line 1 "z:\\\\job\\\\src\\\\player.cpp"', `void f(unsigned n) { void* p = ${code}; }`].join('\n');
+  assert.deepEqual(lintPreprocessed(pre(malloca), (f) => f.includes('/src/')), []);
+  assert.ok(lintPreprocessed(pre('__pragma(code_seg(".x")) 0'), (f) => f.includes('/src/')).some((e) => /__pragma/.test(e.message)));
+  assert.ok(lintPreprocessed(pre(`${malloca} + __pragma(warning(disable: 4996)) 0`), (f) => f.includes('/src/')).some((e) => /__pragma/.test(e.message)));
+  assert.ok(lintSubmission({ 'src/player.cpp': `void f(unsigned n) { void* p = ${malloca}; }` }, allowed).some((e) => /__pragma/.test(e.message)), 'written by hand in the source');
+});
+
 test('paths that differ from main or each other only by letter case are rejected', () => {
   const opts = { allowedPaths: ['src/**'], trackedPaths: ['src/Utility/MD5.cpp', 'src/Utility/MD5.h'] };
   const clash = lintSubmission({ 'src/Utility/Md5.cpp': 'int x;\n' }, opts);
