@@ -5,7 +5,7 @@ import { PEImage } from '../src/shared/pe.js';
 import { CoffObject } from '../src/shared/coff.js';
 import { parseListing } from '../src/shared/listing.js';
 import { parseAnnotations } from '../src/shared/annotations.js';
-import { compareObject, compareFunction, compareLiteral, bindAnnotations, STATUS, lcsRatio, sameOriginal, isDeletingDestructor, resolvedEffectiveHash, sameTarget } from '../src/shared/compare.js';
+import { compareObject, compareFunction, compareLiteral, bindAnnotations, STATUS, lcsRatio, sameOriginal, isDeletingDestructor, resolvedEffectiveHash, sameTarget, withInlineCatches } from '../src/shared/compare.js';
 import { reconcile } from '../src/shared/reconcile.js';
 
 const FILE = 'src/player.cpp';
@@ -651,4 +651,57 @@ test('a float global binds by its name, not the value the listing shows before i
   const { annotations } = parseAnnotations(['// GLOBAL: gl_00045', 'float g_scale = 0.7f;', ''].join('\n'), FILE);
   const { bindings } = bindAnnotations({ listing, file: FILE, annotations });
   assert.equal(bindings.get('?g_scale@@3MA'), 'gl_00045');
+});
+
+// owner (5 bytes), then two funclets in its section; the first funclet calls ?Callee@@YAXXZ.
+function inlineCatchCase(firstFunclet, secondFunclet = '__catch$_other$0') {
+  const owner = Buffer.from('558bec5dc3', 'hex');
+  const funclet = Buffer.from('e800000000c3', 'hex');
+  const obj = new CoffObject(buildCoff({
+    sections: [{ name: '.text$mn', data: Buffer.concat([owner, funclet, Buffer.from([0xc3])]), relocs: [{ offset: 6, symbolIndex: 4, type: 0x14 }] }],
+    symbols: [
+      { name: '.text$mn', section: 1, storageClass: 3 },
+      { name: '_owner', section: 1, type: 0x20 },
+      { name: firstFunclet, section: 1, value: 5, type: 0x20, storageClass: 3 },
+      { name: secondFunclet, section: 1, value: 11, type: 0x20, storageClass: 3 },
+      { name: '?Callee@@YAXXZ', section: 0, type: 0x20 },
+    ],
+  }));
+  const text = Buffer.alloc(0x200, 0xcc);
+  Buffer.concat([owner, funclet]).copy(text);
+  text.writeInt32LE(CALLEE_ADDR - (FN_ADDR + 10), 6);
+  text[CALLEE_ADDR - FN_ADDR] = 0xc3;
+  const pe = new PEImage(buildPe({ sections: [{ name: '.text', rva: 0x1000, data: text }] }));
+  const objFns = new Map(obj.functions().map((f) => [f.name, f]));
+  const syms = symbols();
+  const compare = (origSize) => compareFunction({ fn: withInlineCatches(obj, objFns, objFns.get('_owner'), origSize), addr: FN_ADDR, origSize, pe,
+    resolve: (n) => (n === '?Callee@@YAXXZ' ? 'fn_00002' : null), symbols: syms, literalOf: () => null });
+  return { objFns, compare };
+}
+
+test('an owner whose original extent includes its inline catch funclet is compared with it', () => {
+  const { objFns, compare } = inlineCatchCase('__catch$_owner$0');
+  const r = compare(11);
+  assert.equal(r.status, STATUS.EXACT);
+  assert.equal(r.score, 1);
+  assert.deepEqual(r.size, { ours: 11, original: 11 });
+  // The funclet stays a function of its own.
+  assert.equal(objFns.get('_owner').bytes.length, 5);
+  assert.equal(objFns.get('__catch$_owner$0').bytes.length, 6);
+});
+
+test('inline catch funclets are not absorbed when the original extent does not line up', () => {
+  const { compare } = inlineCatchCase('__catch$_owner$0');
+  for (const size of [8, 12]) {
+    const r = compare(size);
+    assert.equal(r.status, STATUS.MISMATCH);
+    assert.equal(r.size.ours, 5);
+  }
+});
+
+test("a following catch funclet of another function is never absorbed", () => {
+  const { compare } = inlineCatchCase('__catch$_other$0', '__catch$_owner$0');
+  const r = compare(11);
+  assert.equal(r.status, STATUS.MISMATCH);
+  assert.equal(r.size.ours, 5);
 });

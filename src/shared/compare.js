@@ -213,7 +213,7 @@ export function compareObject({ obj, listing, file, annotations, symbols, nameIn
         folded.push({ ...base, status: sym?.addr == null ? STATUS.NO_ADDRESS : STATUS.MISSING, score: 0 });
         continue;
       }
-      const r = compareFunction({ fn: withLocalNames(fn), addr: sym.addr, origSize: sym.size, pe, resolve, symbols, proc: procsBySymbol.get(symbol), literalOf: (s) => obj.literal(s), constantOf: (s) => obj.constantData(s), eh, sizeAt });
+      const r = compareFunction({ fn: withLocalNames(withInlineCatches(obj, objFns, fn, sym.size)), addr: sym.addr, origSize: sym.size, pe, resolve, symbols, proc: procsBySymbol.get(symbol), literalOf: (s) => obj.literal(s), constantOf: (s) => obj.constantData(s), eh, sizeAt });
       folded.push({ ...base, addr: sym.addr, status: r.status, score: r.score, size: r.size });
       continue;
     }
@@ -226,7 +226,7 @@ export function compareObject({ obj, listing, file, annotations, symbols, nameIn
       continue;
     }
     const proc = procsBySymbol.get(symbol);
-    const r = compareFunction({ fn: withLocalNames(fn), addr: sym.addr, origSize: sym.size, pe, resolve, symbols, proc, literalOf: (s) => obj.literal(s), constantOf: (s) => obj.constantData(s), eh, sizeAt });
+    const r = compareFunction({ fn: withLocalNames(withInlineCatches(obj, objFns, fn, sym.size)), addr: sym.addr, origSize: sym.size, pe, resolve, symbols, proc, literalOf: (s) => obj.literal(s), constantOf: (s) => obj.constantData(s), eh, sizeAt });
     inferred.push(...r.inferred);
     delete r.inferred;
     const deletingDestructor = /^\?\?1/.test(symbol) && isDeletingDestructor(pe, sym.addr, sym.size);
@@ -236,6 +236,36 @@ export function compareObject({ obj, listing, file, annotations, symbols, nameIn
   const boundSymbols = new Set([...bindings.keys(), ...byAnn.values()]);
   const unannotated = [...objFns.keys()].filter((n) => !boundSymbols.has(n) && !isCompilerGenerated(n));
   return { file, functions, folded, bindings: Object.fromEntries(bindings), inferred: dedupeInferred(inferred), unannotated, errors };
+}
+
+/**
+ * MSVC can place a function's catch funclets (__catch$<owner>$N) in the owner's own section, right
+ * after its body. The original's symbol then covers body and funclets, while COFF slicing ends the
+ * owner where its first funclet begins. When the owner is followed by a run of its own funclets
+ * whose end is exactly the original's extent, the owner is compared as all of them together.
+ * Anything else (another symbol first, an extent that does not line up) leaves it as it is.
+ */
+export function withInlineCatches(obj, objFns, fn, origSize) {
+  if (!origSize || origSize <= fn.bytes.length) return fn;
+  const prefix = `__catch$${fn.name}$`;
+  const following = [...objFns.values()]
+    .filter((f) => f.section === fn.section && f.offset >= fn.offset + fn.bytes.length && f !== fn)
+    .sort((a, b) => a.offset - b.offset);
+  const end = fn.offset + origSize;
+  const run = [];
+  let at = fn.offset + fn.bytes.length;
+  for (const f of following) {
+    if (!f.name.startsWith(prefix) || f.offset !== at) return fn;
+    at += f.bytes.length;
+    if (at > end) return fn;
+    run.push(f);
+    if (at === end) break;
+  }
+  const last = run.at(-1);
+  if (!last || last.offset + last.bytes.length !== end) return fn;
+  const bytes = obj.section(fn.section).data.subarray(fn.offset, end);
+  const relocs = [...fn.relocs, ...run.flatMap((f) => f.relocs.map((r) => ({ ...r, offset: r.offset + f.offset - fn.offset })))];
+  return { ...fn, bytes, relocs };
 }
 
 // Our compiled code as the listing shows it, for reviewers to read next to the original.
