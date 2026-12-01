@@ -553,6 +553,7 @@ export async function toolchainInstall(ws, { log = console.log, smoke = smokeCom
   return {
     installed: installed[ws.project.toolchain].root,
     toolchains: installed,
+    env: toolchainEnv(ws.project.toolchain, installed),
     runner: ws.config.runners[ws.project.toolchain].type,
     clSha256: ws.config.envDigest,
     matchesServer: !pinned || pinned === ws.config.envDigest,
@@ -561,6 +562,21 @@ export async function toolchainInstall(ws, { log = console.log, smoke = smokeCom
       ? `the server has no package for ${[...new Set(missing)].join(', ')}: units built with it cannot be checked here; ask a maintainer`
       : 'td_check now compiles on this machine. Check your whole region (and td_check includers: true after header changes) before td_submit.',
   };
+}
+
+/**
+ * The variables standalone builds (rodecomp scripts/exe/build_exe.py, rodecomp-plugins build.py)
+ * read to find the kits: RODECOMP_TOOLCHAIN for the default one, RODECOMP_<NAME>_TOOLCHAIN for each
+ * extra one, NAME being its name without the "ragnarok-" prefix, upper case, - as _ (ragnarok-vc90 ->
+ * RODECOMP_VC90_TOOLCHAIN). Values are host paths.
+ */
+export function toolchainEnv(defaultName, installed) {
+  const env = {};
+  for (const [name, { root }] of Object.entries(installed)) {
+    const key = name === defaultName ? 'RODECOMP_TOOLCHAIN' : `RODECOMP_${name.replace(/^ragnarok-/, '').toUpperCase().replace(/-/g, '_')}_TOOLCHAIN`;
+    env[key] = root;
+  }
+  return env;
 }
 
 const WINE_INSTALL = 'Debian/Ubuntu: sudo dpkg --add-architecture i386 && sudo apt update && sudo apt install wine wine64 wine32:i386';

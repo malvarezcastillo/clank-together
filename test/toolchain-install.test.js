@@ -87,6 +87,7 @@ test('td toolchain install: the default compiler and every extra one, keeping ot
   assert.equal(fs.readFileSync(runners['kit-vc90'].clPath, 'utf8'), 'vc9');
   assert.equal(result.toolchains['kit-vc90'].matchesLock, true);
   assert.deepEqual(result.missing, ['kit-missing'], 'a toolchain the server has no package for is reported');
+  assert.deepEqual(result.env, { RODECOMP_TOOLCHAIN: runners.kit.toolchainRoot, RODECOMP_KIT_VC90_TOOLCHAIN: runners['kit-vc90'].toolchainRoot });
   assert.deepEqual(smoked, [
     ['kit', runners.kit.clPath, '${TC}\\include'],
     ['kit-vc90', runners['kit-vc90'].clPath, '${TC}\\VC\\include'],

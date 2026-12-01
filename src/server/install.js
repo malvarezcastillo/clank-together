@@ -150,6 +150,19 @@ if (-not $env:TD_TOOLCHAIN) {
   try { $compilerReady = Run-Step '[3/4] Install compiler' @('toolchain', 'install') }
   finally { Pop-Location }
 } else { Show-Line '  ✅ [3/4] Using supplied compiler' Green }
+# RODECOMP_TOOLCHAIN, RODECOMP_VC90_TOOLCHAIN, ...: where standalone builds (rodecomp, rodecomp-plugins
+# scripts/build.py) find the kits. Kept in the user environment and set for this session.
+if ($compilerReady -and -not $env:TD_TOOLCHAIN) {
+  Push-Location $dir
+  try { $kitLines = & $exe toolchain env 2>$null } finally { Pop-Location }
+  foreach ($line in $kitLines) {
+    if ($line -match '^(RODECOMP_[A-Z0-9_]+)=(.+)$') {
+      [Environment]::SetEnvironmentVariable($Matches[1], $Matches[2], 'User')
+      Set-Item -Path "Env:$($Matches[1])" -Value $Matches[2]
+      Show-Line "  ✅ $($Matches[1]) = $($Matches[2])" Green
+    }
+  }
+}
 $connectReady = Run-Step '[4/4] Configure AI connection' @('connect', '--workspace', $dir)
 $codexPresent = [bool](Get-Command codex -ErrorAction SilentlyContinue)
 $codexReady = $false
@@ -376,6 +389,16 @@ if [ -n "\${TD_TOOLCHAIN:-}" ]; then
 else
   step '[2/4] Set up workspace' "$BIN/td" "$@" || fail_setup
   (cd "$DIR" && step '[3/4] Install compiler' "$BIN/td" toolchain install) || compiler_ready=0
+  # RODECOMP_TOOLCHAIN, RODECOMP_VC90_TOOLCHAIN, ...: where standalone builds (rodecomp, rodecomp-plugins
+  # scripts/build.py) find the kits. One managed block in ~/.profile, rewritten on every run.
+  if [ "$compiler_ready" = 1 ] && kit_lines=$(cd "$DIR" && "$BIN/td" toolchain env 2>/dev/null) && [ -n "$kit_lines" ]; then
+    profile="$HOME/.profile"; touch "$profile"
+    sed -i '/^# >>> clank-together toolchains >>>$/,/^# <<< clank-together toolchains <<<$/d' "$profile"
+    { echo '# >>> clank-together toolchains >>>'
+      printf '%s\\n' "$kit_lines" | while IFS='=' read -r name value; do printf "export %s='%s'\\n" "$name" "$value"; done
+      echo '# <<< clank-together toolchains <<<'; } >> "$profile"
+    printf '%s\\n' "$kit_lines" | while IFS='=' read -r name value; do show_line "  ✅ $name = $value" "$GREEN"; done
+  fi
 fi
 step '[4/4] Configure AI connection' "$BIN/td" connect --workspace "$DIR" || connect_ready=0
 codex_ready=0

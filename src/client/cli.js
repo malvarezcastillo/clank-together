@@ -21,7 +21,8 @@ Setup
        [--runner docker|native|wine]          configure the compiler
        [--toolchain <toolchain root>]         compiler layout of the project (e.g. re/toolchain)
        [--vc <VC dir>] [--sdk <SDK dir>] [--image <docker image>]
-  td toolchain install                        download the compiler (approved accounts) for local checks
+  td toolchain install                        download the compiler for local checks
+  td toolchain env                            RODECOMP_TOOLCHAIN=... lines for standalone builds
   td sync                                     pull main (clean tree only), verify/update target.exe and refresh symbols
   td ghidra download                          the server's Ghidra project (names applied, refreshed after merges)
   td ghidra install | build | sync            pinned Ghidra: install it, analyze locally, re-apply symbols
@@ -293,7 +294,15 @@ connect your AI with:  td connect --workspace "${ws.dir}"`);
       return print(await client.post(`/api/batches/${args[0]}/cancel`));
     case 'toolchain':
       if (args[0] === 'install') return print(await ops.toolchainInstall(ws));
-      throw new Error('usage: td toolchain install');
+      if (args[0] === 'env') {
+        // NAME=path per installed kit, for shells and the installers (RODECOMP_TOOLCHAIN, RODECOMP_VC90_TOOLCHAIN).
+        const installed = Object.fromEntries(Object.entries(ws.config.runners ?? {})
+          .filter(([, r]) => r?.toolchainRoot && (r.type === 'native' || r.type === 'wine'))
+          .map(([name, r]) => [name, { root: r.type === 'wine' ? r.toolchainRoot.replace(/^Z:/i, '').replace(/\\/g, '/') : r.toolchainRoot }]));
+        for (const [k, v] of Object.entries(ops.toolchainEnv(ws.project.toolchain, installed))) console.log(`${k}=${v}`);
+        return;
+      }
+      throw new Error('usage: td toolchain install | td toolchain env');
     case 'regions': {
       const r = await ops.regions(ws, { free: values.free, prefix: values.prefix, limit: Number(values.limit) || 30 });
       if (values.json) return print(r);
