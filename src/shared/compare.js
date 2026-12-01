@@ -385,6 +385,9 @@ export function compareFunction({ fn, addr, origSize, pe, resolve, symbols, proc
   // Constants the code reads whole, literal or named read-only data: what they hold.
   const constants = [];
   const inferred = [];
+  // Whether the code reaches a global (bound to a data address) whole: written as a literal it would
+  // read the same bytes, so the entries are kept for maintenance to compare (sameConstantBytes).
+  let boundData = false;
   const baseRelocs = pe.baseRelocations();
   // Without a relocation table every absolute pointer is unmarked, so its value is the only evidence:
   // it is then judged like any other reference, by the address it reaches.
@@ -409,6 +412,7 @@ export function compareFunction({ fn, addr, origSize, pe, resolve, symbols, proc
       : symName.replace(/\?A0x[0-9a-f]{8}@/g, '?A@').replace(/_Closure_wrapper_[0-9a-f]{8}_/g, '_Closure_wrapper__');
     effective.push(`${r.offset}:${r.kind}:${target && target.addr != null ? wrap(target.addr + addend) : `?${stable}+${addend}`}`);
     if (!(target && target.addr != null)) unresolvedRefs.push({ index: effective.length - 1, name: symName, addend, prefix: `${r.offset}:${r.kind}:` });
+    else if (!addend && target.kind === 'global') boundData = true;
   };
 
   for (const r of fn.relocs) {
@@ -552,7 +556,7 @@ export function compareFunction({ fn, addr, origSize, pe, resolve, symbols, proc
     // Regions can include equal positions between differences and are capped for display.
     differingBytes: origSize > 0 && sameLength ? diffs.length : null,
     codeHash: codeHash(ours, proc),
-    ...effectiveFingerprint(ours, relocMasked, effective, unresolvedRefs, constants, pe.is64),
+    ...effectiveFingerprint(ours, relocMasked, effective, unresolvedRefs, constants, pe.is64, boundData),
     diffRegions: sameLength ? diffRegions(diffs, ours, orig, proc) : [],
     relocations: relocResults.filter((r) => !r.ok || r.unresolved),
     // Where the original points is only meaningful when the code lines up.
@@ -818,12 +822,13 @@ function effectiveFromParts(bytesHash, effective) {
 // References to names no symbol of the database has yet (a function renamed in the same
 // submission) keep what is needed to hash them again once the submission's bindings are known.
 // Constants keep what they hold, so a maintenance check can match a literal against a named
-// read-only constant with the same bytes.
-function effectiveFingerprint(bytes, masked, effective, unresolvedRefs, constants, is64) {
+// read-only constant with the same bytes. A function that reaches an address it may later read
+// as a literal instead keeps its parts too (`bound`), so the two can be compared entry by entry.
+function effectiveFingerprint(bytes, masked, effective, unresolvedRefs, constants, is64, bound = false) {
   const bytesHash = maskedBytesHash(bytes, masked);
   return {
     effectiveHash: effectiveFromParts(bytesHash, effective),
-    ...((unresolvedRefs.length || constants.length) && { effectiveParts: { bytesHash, effective, unresolvedRefs, is64, ...(constants.length && { constants }) } }),
+    ...((unresolvedRefs.length || constants.length || bound) && { effectiveParts: { bytesHash, effective, unresolvedRefs, is64, ...(constants.length && { constants }) } }),
   };
 }
 
