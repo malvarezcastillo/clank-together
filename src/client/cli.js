@@ -164,7 +164,8 @@ async function connect(dir) {
   const ws = Workspace.find(dir);
   const l = await launcher();
   const args = [...l.args, 'mcp', '--workspace', ws.dir];
-  const claudeCmd = process.platform === 'win32' ? 'claude.cmd' : 'claude';
+  // Through the shell on Windows, "claude" finds the native claude.exe as well as an npm claude.cmd.
+  const claudeCmd = 'claude';
   const shell = process.platform === 'win32';
   // Replace an earlier registration: it may point at another workspace or an older td.
   spawnSync(claudeCmd, ['mcp', 'remove', '--scope', 'user', 'clank-together'], { encoding: 'utf8', shell });

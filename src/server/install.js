@@ -119,7 +119,19 @@ Show-Line '  [1/4] Download client ...'
 $exe = Join-Path $bin 'td.exe'
 Invoke-WebRequest "$server/download/td-windows-x64.exe" -OutFile "$exe.part" -UseBasicParsing
 if ((Get-FileHash "$exe.part" -Algorithm SHA256).Hash.ToLower() -ne '${sha}') { Remove-Item "$exe.part"; throw 'td download failed its checksum check' }
-Move-Item -Force "$exe.part" $exe
+# A running td.exe (an AI session's MCP server) cannot be overwritten, but it can be renamed:
+# move it aside first, as td's self-update does (td deletes the .old file on its next start).
+if ((Test-Path -LiteralPath $exe) -and (Get-FileHash $exe -Algorithm SHA256).Hash.ToLower() -eq '${sha}') {
+  Remove-Item -LiteralPath "$exe.part"
+} else {
+  if (Test-Path -LiteralPath $exe) {
+    # Copies still running stay; the rest go.
+    Get-ChildItem -LiteralPath $bin -Filter 'td.exe.old*' | Remove-Item -Force -ErrorAction SilentlyContinue
+    if (Test-Path -LiteralPath "$exe.old") { Rename-Item -LiteralPath $exe -NewName ('td.exe.old-' + [guid]::NewGuid().ToString('N')) }
+    else { Rename-Item -LiteralPath $exe -NewName 'td.exe.old' }
+  }
+  Move-Item "$exe.part" $exe
+}
 Show-Line '  ✅ [1/4] Client downloaded and verified' Green
 
 $userPath = [Environment]::GetEnvironmentVariable('Path', 'User')
