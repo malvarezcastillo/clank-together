@@ -3,9 +3,10 @@
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { execFileSync } from 'node:child_process';
+import { execFileSync, spawnSync } from 'node:child_process';
 import { Api } from './api.js';
 import { Workspace, sha256File } from './workspace.js';
+import { PEImage } from '../shared/pe.js';
 import { checkUnits, summarizeCheck } from '../shared/check.js';
 import { reconcile } from '../shared/reconcile.js';
 import { lintSubmission, matchesAny } from '../shared/lint.js';
@@ -515,7 +516,7 @@ export async function toolchainInstall(ws, { log = console.log } = {}) {
       execFileSync('wine', ['--version'], { stdio: 'ignore' });
     } catch {
       throw new Error(process.arch === 'x64'
-        ? 'the compiler is a Windows program: install wine first (e.g. apt install wine64), then run td toolchain install again'
+        ? `the compiler is a Windows program: install wine first (${WINE_INSTALL}), then run td toolchain install again`
         : `the compiler is an x86 Windows program: on ${process.arch} it needs x86 wine under emulation (box64 + wine, or an x86-64 container: docker run --platform linux/amd64), then run td toolchain install again`);
     }
   }
@@ -529,6 +530,7 @@ export async function toolchainInstall(ws, { log = console.log } = {}) {
   for (const pkg of packages) {
     const root = await fetchToolchain(ws, pkg, log);
     ws.config.runners = { ...ws.config.runners, [pkg.name]: runnerConfig({ toolchain: root, project: ws.project, compiler: pkg.compiler }) };
+    if (ws.config.runners[pkg.name].type === 'wine') checkWineRuns(pkg.name, ws.config.runners[pkg.name].clPath);
     const clSha256 = sha256File(ws.config.runners[pkg.name].clPath);
     installed[pkg.name] = { root, matchesLock: !lock[pkg.name]?.clSha256 || lock[pkg.name].clSha256 === clSha256 };
   }
@@ -547,6 +549,23 @@ export async function toolchainInstall(ws, { log = console.log } = {}) {
       ? `the server has no package for ${[...new Set(missing)].join(', ')}: units built with it cannot be checked here; ask a maintainer`
       : 'td_check now compiles on this machine. Check your whole region (and td_check includers: true after header changes) before td_submit.',
   };
+}
+
+const WINE_INSTALL = 'Debian/Ubuntu: sudo dpkg --add-architecture i386 && sudo apt update && sudo apt install wine wine64 wine32:i386';
+
+/**
+ * Runs a kit's cl.exe once under wine: without arguments it prints its banner. A 32-bit cl.exe
+ * (VC9, VC10) under a wine without 32-bit support exits 0 and prints nothing, so the banner is
+ * what proves the compiler runs.
+ */
+function checkWineRuns(name, clPath) {
+  // cl.exe prints its banner on stderr.
+  const r = spawnSync('wine', [clPath], { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'], env: { ...process.env, WINEDEBUG: '-all' }, timeout: 120_000 });
+  if (/Microsoft \(R\)/.test(`${r.stdout ?? ''}${r.stderr ?? ''}`)) return;
+  const pe = new PEImage(fs.readFileSync(clPath));
+  throw new Error(pe.is64
+    ? `the ${name} compiler does not run under wine: check your wine install (${WINE_INSTALL}), then run td toolchain install again`
+    : `the ${name} compiler is a 32-bit Windows program and your wine cannot run 32-bit programs: install 32-bit wine (${WINE_INSTALL}), then run td toolchain install again`);
 }
 
 /** One package (`pkg` from /api/toolchain), downloaded and unpacked once per hash; its root folder. */

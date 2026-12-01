@@ -319,7 +319,7 @@ else show_line '  ⚠ INSTALLATION INCOMPLETE — workspace and target preserved
 printf '  Workspace  %s\\n  Server     %s\\n  Log        %s\\n' "$DIR" "$SERVER" "$LOG"
 if [ "$compiler_ready" = 0 ]; then
   if [ "$ASSET" = td-linux-arm64 ]; then show_line '  Retry inside your workspace: td toolchain install (ARM64 needs x86 wine via box64, or an x86-64 container)' "$YELLOW"
-  else show_line '  Retry inside your workspace: td toolchain install (Linux requires wine)' "$YELLOW"; fi
+  else show_line '  Retry inside your workspace: td toolchain install (needs 32- and 64-bit wine: sudo dpkg --add-architecture i386 && sudo apt update && sudo apt install wine wine64 wine32:i386)' "$YELLOW"; fi
 fi
 if [ "$connect_ready" = 0 ]; then show_line '  Retry: td connect --workspace <your workspace>' "$YELLOW"; fi
 show_line ''
