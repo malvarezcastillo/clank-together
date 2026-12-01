@@ -139,14 +139,19 @@ Tracking or BinDiff), `td-server version set-current 1.1`, `td-server rebuild`.
 
 ## Contributor quick start
 
-Register on the website, wait for approval, create a token under **Account**, then one line:
+Register on the website, wait for approval, create a token under **Account**, then one line (it asks
+for the token; `TD_TOKEN` passes it non-interactively):
 
 ```powershell
-$env:TD_TOKEN='td_...'; irm https://clank.rodecomp.online/install.ps1 | iex # Windows
+irm https://clank.rodecomp.online/install.ps1 | iex # Windows
 ```
 ```sh
-curl -fsSL https://clank.rodecomp.online/install.sh | TD_TOKEN=td_... sh  # Linux
+curl -fsSL https://clank.rodecomp.online/install.sh | sh  # Linux
 ```
+
+Rerunning it over an existing or partial installation updates td, fast-forwards a clean workspace,
+refreshes the target and symbols, reinstalls missing compilers and re-registers the AI connection,
+reusing the saved token.
 
 It installs `td` (a single executable, no Node.js; git is the only other requirement), sets up the
 workspace and connects the AI (Claude Code automatically, other MCP clients via the printed settings).

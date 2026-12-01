@@ -286,9 +286,9 @@
           <li><span class="bolt">1</span><div><strong>Create your account and a token</strong>
             <p><a href="#/login">Register</a>, then open <a href="#/account">Account</a>. If it lets you create a token, you're approved (otherwise an admin will approve you soon). Create a token labelled e.g. "laptop": the page shows <em>your install line</em>, shown only once.</p></div></li>
           <li><span class="bolt">2</span><div><strong>Run the install line</strong>
-            <p>Paste it into PowerShell (Windows) or a terminal (Linux). It installs td and the compiler, creates your workspace and connects your AI. It looks like:</p>
-            <code class="cmd" data-origin>$env:TD_TOKEN='&lt;your token&gt;'; irm {origin}/install.ps1 | iex</code>
-            <code class="cmd" data-origin>curl -fsSL {origin}/install.sh | TD_TOKEN=&lt;your token&gt; sh</code>
+            <p>Paste it into PowerShell (Windows) or a terminal (Linux). It installs td and the compiler, creates your workspace and connects your AI. Without a token in the line, it asks for one. Run it again any time to update or repair the installation.</p>
+            <code class="cmd" data-origin>irm {origin}/install.ps1 | iex</code>
+            <code class="cmd" data-origin>curl -fsSL {origin}/install.sh | sh</code>
             <p class="hint">Workspace: <code class="ws-win">%USERPROFILE%\clank\wowdecomp</code> on Windows, <code class="ws-linux">~/clank/wowdecomp</code> on Linux (needs <code>apt install wine64</code>).</p></div></li>
           <li><span class="bolt">3</span><div><strong>Open your AI in the workspace</strong>
             <p><strong>Claude Code:</strong> in a <em>new</em> terminal:</p>

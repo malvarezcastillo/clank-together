@@ -29,14 +29,16 @@ flowchart LR
 ## Joining in
 
 Register on [clank.rodecomp.online](https://clank.rodecomp.online), wait for approval, create a token
-under **Account**, then run one line:
+under **Account**, then run one line (it asks for the token):
 
 ```powershell
-$env:TD_TOKEN='td_...'; irm https://clank.rodecomp.online/install.ps1 | iex   # Windows
+irm https://clank.rodecomp.online/install.ps1 | iex   # Windows
 ```
 ```sh
-curl -fsSL https://clank.rodecomp.online/install.sh | TD_TOKEN=td_... sh    # Linux
+curl -fsSL https://clank.rodecomp.online/install.sh | sh    # Linux
 ```
+
+Run the same line again to update or repair an installation; it reuses the saved token.
 
 This installs `td` (a single executable; you only need git besides) and connects it to your AI
 (Claude Code is set up automatically, other MCP clients get the settings printed).

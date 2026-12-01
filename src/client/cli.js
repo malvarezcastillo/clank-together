@@ -15,8 +15,8 @@ import { hex } from '../shared/annotations.js';
 const HELP = `td - Clank Together contributor client
 
 Setup
-  td setup <server-url> <dir> --token T       clone the repo,
-       [--exe <your copy of the target>]      verify your exe, check the token,
+  td setup <server-url> <dir> [--token T]     clone the repo (or update an existing workspace),
+       [--exe <your copy of the target>]      verify your exe, check the token (default: the saved one),
        [--runner docker|native|wine]          configure the compiler
        [--toolchain <toolchain root>]         compiler layout of the project (e.g. re/toolchain)
        [--vc <VC dir>] [--sdk <SDK dir>] [--image <docker image>]
@@ -163,9 +163,13 @@ async function connect(dir) {
   const ws = Workspace.find(dir);
   const l = await launcher();
   const args = [...l.args, 'mcp', '--workspace', ws.dir];
-  const claude = spawnSync(process.platform === 'win32' ? 'claude.cmd' : 'claude', ['mcp', 'add', '--scope', 'user', 'clank-together', '--', l.command, ...args], { encoding: 'utf8', shell: process.platform === 'win32' });
+  const claudeCmd = process.platform === 'win32' ? 'claude.cmd' : 'claude';
+  const shell = process.platform === 'win32';
+  // Replace an earlier registration: it may point at another workspace or an older td.
+  spawnSync(claudeCmd, ['mcp', 'remove', '--scope', 'user', 'clank-together'], { encoding: 'utf8', shell });
+  const claude = spawnSync(claudeCmd, ['mcp', 'add', '--scope', 'user', 'clank-together', '--', l.command, ...args], { encoding: 'utf8', shell });
   if (claude.status === 0) console.log('Claude Code: connected (MCP server "clank-together"). Start claude and ask it to read AGENTS.md and claim a task.');
-  else console.log('Claude Code: not found, or already connected (claude mcp list shows it).');
+  else console.log('Claude Code: not found (install it, then run td connect again).');
   console.log(`\nOther MCP clients (Claude Desktop, Cursor, Windsurf, VS Code, Cline, Codex, Gemini CLI, ...): add this to their MCP server settings:
 ${JSON.stringify({ mcpServers: { 'clank-together': { command: l.command, args } } }, null, 2)}
 

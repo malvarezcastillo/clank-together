@@ -21,8 +21,10 @@ export function api(ws) {
 }
 
 /**
- * Creates a workspace: clones the repo, downloads and verifies the target,
- * fetches the symbol snapshot and records toolchain settings.
+ * Creates a workspace, or brings an existing one up to date (a rerun after a partial install):
+ * clones the repo or fast-forwards a clean clone, downloads and verifies the target, fetches the
+ * symbol snapshot and records toolchain settings. A compiler set up earlier is kept unless
+ * runner options are given.
  */
 export async function setup({ server, dir, token, exe, runner, vc, sdk, image, toolchain, log = console.log }) {
   const anon = new Api(server);
@@ -43,6 +45,9 @@ export async function setup({ server, dir, token, exe, runner, vc, sdk, image, t
   if (!fs.existsSync(path.join(abs, '.git'))) {
     log(`cloning ${info.git} into ${abs}`);
     execFileSync('git', ['clone', '-q', info.git, abs], { stdio: 'inherit' });
+  } else {
+    const { pulled, changed } = pullMain(new Workspace(abs));
+    log(pulled ? `updated ${abs} to the server's main` : changed.length ? `kept ${abs} as it is: ${changed.length} uncommitted files` : `kept ${abs} as it is: it has local commits main does not`);
   }
   const ws = new Workspace(abs);
   ws.config.server = server.replace(/\/+$/, '');
@@ -62,7 +67,9 @@ export async function setup({ server, dir, token, exe, runner, vc, sdk, image, t
   log(`target verified: sha256 ${info.version.sha256}`);
 
   const lock = loadToolchainLock(abs)[info.toolchain] ?? {};
-  ws.config.runners = { ...ws.config.runners, [info.toolchain]: runnerConfig({ runner, vc, sdk, image: image ?? (runner === 'docker' ? lock.image : undefined), toolchain, project: ws.project }) };
+  if (runner || vc || sdk || image || toolchain || !ws.config.runners?.[info.toolchain]) {
+    ws.config.runners = { ...ws.config.runners, [info.toolchain]: runnerConfig({ runner, vc, sdk, image: image ?? (runner === 'docker' ? lock.image : undefined), toolchain, project: ws.project }) };
+  }
   ws.save();
   await refreshSymbols(ws, info.version.id);
   ws.config.envDigest = await computeEnvDigest(ws, info.toolchain);
@@ -202,6 +209,25 @@ export function writeEditorCompileDb(ws) {
  * so the clone is moved to main. A local commit main does not have keeps the clone where it is.
  */
 export async function sync(ws) {
+  const { pulled, rewritten, changed } = pullMain(ws);
+  const { version } = await api(ws).get('/api/info');
+  const updated = await refreshTarget(ws, version);
+  const snap = await refreshSymbols(ws, version.id);
+  // A newer Ghidra project on the server is only announced (it is a large download).
+  let ghidra = null;
+  try {
+    const g = await api(ws).get('/api/ghidra-project');
+    if (g.sha256 !== ws.config.ghidraPackage) ghidra = `a newer Ghidra project is available (${(g.size / 1048576).toFixed(0)} MB): td ghidra download`;
+  } catch {}
+  const note = changed.length
+    ? `not fast-forwarded: ${changed.length} uncommitted files (${changed.slice(0, 5).join(', ')}); submit or set them aside first`
+    : 'could not fast-forward (local commits or conflicting changes); merge origin/main yourself';
+  writeEditorCompileDb(ws);
+  return { head: ws.head(), fastForwarded: pulled, ...(rewritten && { rewrittenMain: true }), target: { version: version.id, sha256: version.sha256, updated }, symbols: snap.symbols.length, ghidra, note: pulled ? null : note };
+}
+
+/** Fetches origin and moves a clean clone to its main (see sync). */
+function pullMain(ws) {
   ws.git('fetch', '-q', 'origin');
   const changed = ws.changedFiles();
   let pulled = !changed.length;
@@ -217,20 +243,7 @@ export async function sync(ws) {
       }
     }
   }
-  const { version } = await api(ws).get('/api/info');
-  const updated = await refreshTarget(ws, version);
-  const snap = await refreshSymbols(ws, version.id);
-  // A newer Ghidra project on the server is only announced (it is a large download).
-  let ghidra = null;
-  try {
-    const g = await api(ws).get('/api/ghidra-project');
-    if (g.sha256 !== ws.config.ghidraPackage) ghidra = `a newer Ghidra project is available (${(g.size / 1048576).toFixed(0)} MB): td ghidra download`;
-  } catch {}
-  const note = changed.length
-    ? `not fast-forwarded: ${changed.length} uncommitted files (${changed.slice(0, 5).join(', ')}); submit or set them aside first`
-    : 'could not fast-forward (local commits or conflicting changes); merge origin/main yourself';
-  writeEditorCompileDb(ws);
-  return { head: ws.head(), fastForwarded: pulled, ...(rewritten && { rewrittenMain: true }), target: { version: version.id, sha256: version.sha256, updated }, symbols: snap.symbols.length, ghidra, note: pulled ? null : note };
+  return { pulled, rewritten, changed };
 }
 
 /**

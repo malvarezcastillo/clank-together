@@ -1,8 +1,11 @@
 // One-line installers. The scripts are generated per request with this server's URL, the project
 // name and the SHA-256 of the td binaries in <dataDir>/downloads (built by tools/build-td).
 //
-//   Windows:  $env:TD_TOKEN='td_...'; irm https://<host>/install.ps1 | iex
-//   Linux:    curl -fsSL https://<host>/install.sh | TD_TOKEN=td_... sh
+//   Windows:  irm https://<host>/install.ps1 | iex
+//   Linux:    curl -fsSL https://<host>/install.sh | sh
+//
+// The API token comes from TD_TOKEN, else the existing workspace, else a prompt. Rerunning over an
+// existing (possibly partial) installation updates td, the workspace, the compilers and the AI setup.
 
 import fs from 'node:fs';
 import path from 'node:path';
@@ -38,15 +41,23 @@ export function installPs1(config, project) {
   const sha = checksums(config)['td-windows-x64.exe'];
   if (!sha) return null;
   return `# Clank Together installer for Windows. Usage (PowerShell, one line):
-#   $env:TD_TOKEN='td_...'; irm ${config.publicUrl}/install.ps1 | iex
-# Installs td (a single program, no Node.js needed), sets up the ${project.name} workspace and
-# connects your AI. Optional: $env:TD_DIR (workspace folder), $env:TD_TOOLCHAIN (local compiler root).
+#   irm ${config.publicUrl}/install.ps1 | iex
+# Installs or updates td (a single program, no Node.js needed), the ${project.name} workspace and
+# your AI connection. Optional: $env:TD_TOKEN (API token; asked for when there is none yet),
+# $env:TD_DIR (workspace folder), $env:TD_TOOLCHAIN (local compiler root).
 $ErrorActionPreference = 'Stop'
 $ProgressPreference = 'SilentlyContinue'
 $server = '${config.publicUrl}'
-$token = $env:TD_TOKEN
-if (-not $token) { $token = Read-Host 'API token (log in on $server and create one under Account)' }
 $dir = if ($env:TD_DIR) { $env:TD_DIR } else { Join-Path $HOME 'clank\\${slug(project.name)}' }
+$configFile = Join-Path $dir '.td\\config.json'
+$existing = Test-Path -LiteralPath $configFile
+$token = $env:TD_TOKEN
+if (-not $token -and $existing) { try { $token = (Get-Content -Raw -LiteralPath $configFile | ConvertFrom-Json).token } catch { $token = $null } }
+if (-not $token) {
+  Write-Host "An API token is needed: log in on $server and create one under Account."
+  $token = (Read-Host 'API token').Trim()
+  if (-not $token) { throw 'No API token given. Run the installer again and paste your token when asked.' }
+}
 $bin = Join-Path $env:LOCALAPPDATA 'ClankTogether\\bin'
 New-Item -ItemType Directory -Force $bin | Out-Null
 $log = Join-Path ([IO.Path]::GetTempPath()) ('rodecomp-install-' + [guid]::NewGuid().ToString('N') + '.log')
@@ -109,6 +120,7 @@ if (-not $userPath) { $userPath = '' }
 if (($userPath -split ';') -notcontains $bin) { [Environment]::SetEnvironmentVariable('Path', ($userPath.TrimEnd(';') + ';' + $bin), 'User') }
 if (($env:Path -split ';') -notcontains $bin) { $env:Path += ';' + $bin }
 
+if ($existing) { Show-Line '  Existing installation found: updating td, the workspace, the compiler and the AI connection' Yellow }
 $setup = @('setup', $server, $dir, '--token', $token)
 if ($env:TD_TOOLCHAIN) { $setup += @('--toolchain', $env:TD_TOOLCHAIN) }
 if (-not (Run-Step '[2/4] Set up workspace' $setup)) { throw "Setup failed. Files preserved. Rerun the installer after correcting the error. Log: $log" }
@@ -122,6 +134,7 @@ $connectReady = Run-Step '[4/4] Configure AI connection' @('connect', '--workspa
 $codexPresent = [bool](Get-Command codex -ErrorAction SilentlyContinue)
 $codexReady = $false
 if ($codexPresent) {
+  try { & codex mcp remove clank-together *> $null } catch {}
   $codexReady = Run-Step 'Register Codex MCP' @('mcp', 'add', 'clank-together', '--', $exe, 'mcp', '--workspace', $dir) 'codex'
   if (-not $codexReady) { $connectReady = $false }
 }
@@ -200,9 +213,10 @@ export function installSh(config, project) {
   const shaArm = sums['td-linux-arm64'] ?? '';
   return `#!/bin/sh
 # Clank Together installer for Linux. Usage (one line):
-#   curl -fsSL ${config.publicUrl}/install.sh | TD_TOKEN=td_... sh
-# Installs td (a single program, no Node.js needed), sets up the ${project.name} workspace and
-# connects your AI. Optional: TD_DIR (workspace folder), TD_TOOLCHAIN (local compiler root).
+#   curl -fsSL ${config.publicUrl}/install.sh | sh
+# Installs or updates td (a single program, no Node.js needed), the ${project.name} workspace and
+# your AI connection. Optional: TD_TOKEN (API token; asked for when there is none yet),
+# TD_DIR (workspace folder), TD_TOOLCHAIN (local compiler root).
 set -eu
 SERVER='${config.publicUrl}'
 case "$(uname -s)-$(uname -m)" in
@@ -211,126 +225,160 @@ case "$(uname -s)-$(uname -m)" in
   *) ASSET= SHA= ;;
 esac
 [ -n "$SHA" ] || { echo "td is not available for $(uname -s) $(uname -m)" >&2; exit 1; }
-TOKEN="\${TD_TOKEN:-}"
-if [ -z "$TOKEN" ]; then printf 'API token (log in on %s and create one under Account): ' "$SERVER"; read -r TOKEN < /dev/tty; fi
 DIR="\${TD_DIR:-$HOME/clank/${slug(project.name)}}"
+EXISTING=0; [ -f "$DIR/.td/config.json" ] && EXISTING=1
+TOKEN="\${TD_TOKEN:-}"
+if [ -z "$TOKEN" ] && [ "$EXISTING" = 1 ]; then
+  TOKEN=$(sed -n 's/^ *"token": *"\\([^"]*\\)".*/\\1/p' "$DIR/.td/config.json" | head -n 1)
+fi
+if [ -z "$TOKEN" ]; then
+  # curl | sh: the script is on stdin, so ask on the terminal.
+  (exec </dev/tty) 2>/dev/null || { echo "An API token is needed: log in on $SERVER, create one under Account, then run: curl -fsSL $SERVER/install.sh | TD_TOKEN=<token> sh" >&2; exit 1; }
+  echo "An API token is needed: log in on $SERVER and create one under Account."
+  printf 'API token: '
+  read -r TOKEN </dev/tty
+  TOKEN=$(printf '%s' "$TOKEN" | tr -d '[:space:]')
+  [ -n "$TOKEN" ] || { echo 'No API token given. Run the installer again and paste your token when asked.' >&2; exit 1; }
+fi
 BIN="$HOME/.local/bin"
 mkdir -p "$BIN"
 umask 077
 LOG=$(mktemp "\${TMPDIR:-/tmp}/rodecomp-install.XXXXXX")
 STEP_LOG=$(mktemp "\${TMPDIR:-/tmp}/rodecomp-step.XXXXXX")
 trap 'rm -f "$STEP_LOG"' EXIT
-CYAN='' GREEN='' YELLOW='' RED='' RESET=''
+CYAN='' GREEN='' YELLOW='' RED='' WHITE='' GRAY='' RESET=''
 if [ -t 1 ] && [ -z "\${NO_COLOR:-}" ]; then
-  CYAN=$(printf '\\033[36m'); GREEN=$(printf '\\033[32m'); YELLOW=$(printf '\\033[33m'); RED=$(printf '\\033[31m'); RESET=$(printf '\\033[0m')
+  CYAN=$(printf '\\033[36m'); GREEN=$(printf '\\033[32m'); YELLOW=$(printf '\\033[33m'); RED=$(printf '\\033[31m')
+  WHITE=$(printf '\\033[97m'); GRAY=$(printf '\\033[90m'); RESET=$(printf '\\033[0m')
 fi
-line() { printf '%s%s%s\\n' "$1" "$2" "$RESET"; }
+# show_line TEXT [COLOR]: like Show-Line in install.ps1 (cyan unless told otherwise).
+show_line() { printf '%s%s%s\\n' "\${2-$CYAN}" "$1" "$RESET"; }
 step() {
   label=$1; shift
-  line "$CYAN" "  $label ..."
+  show_line "  $label ..."
   code=0; "$@" >"$STEP_LOG" 2>&1 || code=$?
   # td tokens use URL-safe characters; do not write the credential into the log.
   sed "s/$TOKEN/[REDACTED]/g" "$STEP_LOG" >> "$LOG"
   if [ "$code" -ne 0 ]; then
-    line "$RED" "  ✗ $label FAILED"
+    show_line "  ✗ $label FAILED" "$RED"
     sed "s/$TOKEN/[REDACTED]/g" "$STEP_LOG"
     return "$code"
   fi
-  line "$GREEN" "  ✅ $label OK"
+  show_line "  ✅ $label OK" "$GREEN"
 }
-line "$CYAN" '+--------------------------------------------------+'
-line "$CYAN" '|                   R O D E C O M P                |'
-line "$CYAN" '|      Ragnarok Online reconstruction project      |'
-line "$CYAN" '+--------------------------------------------------+'
-command -v git >/dev/null 2>&1 || { echo 'git is required: install it (e.g. sudo apt install git) and run this line again' >&2; exit 1; }
+show_line ''
+show_line '  ============================================================================' "$GRAY"
+show_line '   R O D E C O M P' "$YELLOW"
+show_line '   Ragnarok Online reconstruction  /  Contributor setup' "$WHITE"
+show_line '  ============================================================================' "$GRAY"
+show_line ''
 
-line "$CYAN" '  [1/4] Download client ...'
+if ! command -v git >/dev/null 2>&1; then
+  echo 'Installing Git (system package, needs sudo)...'
+  SUDO=; [ "$(id -u)" = 0 ] || SUDO=sudo
+  if command -v apt-get >/dev/null 2>&1; then $SUDO apt-get update -q && $SUDO apt-get install -y -q git
+  elif command -v dnf >/dev/null 2>&1; then $SUDO dnf install -y git
+  elif command -v pacman >/dev/null 2>&1; then $SUDO pacman -S --noconfirm git
+  elif command -v zypper >/dev/null 2>&1; then $SUDO zypper install -y git
+  elif command -v apk >/dev/null 2>&1; then $SUDO apk add git
+  fi
+  git --version || { echo 'Git could not be installed: install it with your package manager and run this line again' >&2; exit 1; }
+fi
+
+show_line '  [1/4] Download client ...'
 curl -fsSL --compressed "$SERVER/download/$ASSET" -o "$BIN/td.part"
 echo "$SHA  $BIN/td.part" | sha256sum -c - >/dev/null || { rm -f "$BIN/td.part"; echo 'td download failed its checksum check' >&2; exit 1; }
 mv "$BIN/td.part" "$BIN/td"
 chmod +x "$BIN/td"
-line "$GREEN" '  ✅ [1/4] Client downloaded and verified'
+show_line '  ✅ [1/4] Client downloaded and verified' "$GREEN"
+
 case ":$PATH:" in
   *":$BIN:"*) ;;
   *) echo 'export PATH="$HOME/.local/bin:$PATH"' >> "$HOME/.profile"; PATH="$BIN:$PATH" ;;
 esac
 
+if [ "$EXISTING" = 1 ]; then show_line '  Existing installation found: updating td, the workspace, the compiler and the AI connection' "$YELLOW"; fi
+fail_setup() { echo "Setup failed. Files preserved. Rerun the installer after correcting the error. Log: $LOG" >&2; exit 1; }
 compiler_ready=1; connect_ready=1
 if [ -n "\${TD_TOOLCHAIN:-}" ]; then
-  step '[2/4] Set up workspace' "$BIN/td" setup "$SERVER" "$DIR" --token "$TOKEN" --toolchain "$TD_TOOLCHAIN" || { echo "Setup failed. Files preserved. Log: $LOG"; exit 1; }
-  line "$GREEN" '  ✅ [3/4] Using supplied compiler'
+  step '[2/4] Set up workspace' "$BIN/td" setup "$SERVER" "$DIR" --token "$TOKEN" --toolchain "$TD_TOOLCHAIN" || fail_setup
+  show_line '  ✅ [3/4] Using supplied compiler' "$GREEN"
 else
-  step '[2/4] Set up workspace' "$BIN/td" setup "$SERVER" "$DIR" --token "$TOKEN" || { echo "Setup failed. Files preserved. Log: $LOG"; exit 1; }
+  step '[2/4] Set up workspace' "$BIN/td" setup "$SERVER" "$DIR" --token "$TOKEN" || fail_setup
   (cd "$DIR" && step '[3/4] Install compiler' "$BIN/td" toolchain install) || compiler_ready=0
 fi
 step '[4/4] Configure AI connection' "$BIN/td" connect --workspace "$DIR" || connect_ready=0
-CONNECT_LOG=$(mktemp "\${TMPDIR:-/tmp}/rodecomp-connect.XXXXXX")
-cp "$STEP_LOG" "$CONNECT_LOG"
-trap 'rm -f "$STEP_LOG" "$CONNECT_LOG"' EXIT
 codex_ready=0
 if command -v codex >/dev/null 2>&1; then
+  codex mcp remove clank-together >/dev/null 2>&1 || true
   if step 'Register Codex MCP' codex mcp add clank-together -- "$BIN/td" mcp --workspace "$DIR"; then codex_ready=1; else connect_ready=0; fi
 fi
-echo
-if [ "$compiler_ready$connect_ready" = 11 ]; then
-  line "$GREEN" '  ✅ INSTALLATION COMPLETE'
-else
-  line "$YELLOW" '  ⚠ INSTALLATION INCOMPLETE — workspace and target preserved'
-fi
+show_line ''
+if [ "$compiler_ready$connect_ready" = 11 ]; then show_line '  ✅ INSTALLATION COMPLETE' "$GREEN"
+else show_line '  ⚠ INSTALLATION INCOMPLETE — workspace and target preserved' "$YELLOW"; fi
 printf '  Workspace  %s\\n  Server     %s\\n  Log        %s\\n' "$DIR" "$SERVER" "$LOG"
 if [ "$compiler_ready" = 0 ]; then
-  if [ "$ASSET" = td-linux-arm64 ]; then line "$YELLOW" '  Retry inside your workspace: td toolchain install (ARM64 needs x86 wine via box64, or an x86-64 container)'
-  else line "$YELLOW" '  Retry inside your workspace: td toolchain install (Linux requires wine)'; fi
+  if [ "$ASSET" = td-linux-arm64 ]; then show_line '  Retry inside your workspace: td toolchain install (ARM64 needs x86 wine via box64, or an x86-64 container)' "$YELLOW"
+  else show_line '  Retry inside your workspace: td toolchain install (Linux requires wine)' "$YELLOW"; fi
 fi
-if [ "$connect_ready" = 0 ]; then line "$YELLOW" '  Retry inside your workspace: td connect'; fi
-echo
-line "$YELLOW" '  NEXT: PUT YOUR AI TO WORK'
-line "$CYAN" '  ============================================================================'
-echo
-line "$YELLOW" '  1. CONNECT YOUR AI'
-echo
-echo '     CLAUDE CODE'
+if [ "$connect_ready" = 0 ]; then show_line '  Retry: td connect --workspace <your workspace>' "$YELLOW"; fi
+show_line ''
+show_line ''
+show_line '  NEXT: PUT YOUR AI TO WORK' "$YELLOW"
+show_line '  ============================================================================' "$GRAY"
+show_line ''
+show_line '  1. CONNECT YOUR AI' "$YELLOW"
+show_line ''
+show_line '     CLAUDE CODE' "$WHITE"
 echo '     Install Claude Code if needed:'
-line "$CYAN" '       https://code.claude.com/docs/en/quickstart'
+show_line '       https://code.claude.com/docs/en/quickstart'
 echo '     Register this workspace if clank-together is not already configured:'
-printf '       claude mcp add --scope user clank-together -- "%s" mcp --workspace "%s"\\n' "$BIN/td" "$DIR"
+show_line "       claude mcp add --scope user clank-together -- \\"$BIN/td\\" mcp --workspace \\"$DIR\\""
 echo '     Open a new terminal (restart any existing AI session), then run:'
-printf '       cd "%s" && claude\\n' "$DIR"
+show_line "       cd \\"$DIR\\" && claude"
 echo '     Type /mcp and confirm clank-together is connected.'
-echo
-echo '     CODEX'
+show_line ''
+show_line '     CODEX' "$WHITE"
 echo '     Install Codex CLI if needed:'
-line "$CYAN" '       https://learn.chatgpt.com/docs/codex/cli#getting-started'
-if [ "$codex_ready" = 1 ]; then line "$GREEN" '     MCP registered automatically for this workspace.'; fi
+show_line '       https://learn.chatgpt.com/docs/codex/cli#getting-started'
+if [ "$codex_ready" = 1 ]; then show_line '     MCP registered automatically for this workspace.' "$GREEN"; fi
 echo '     Register this workspace if clank-together is not already configured:'
-printf '       codex mcp add clank-together -- "%s" mcp --workspace "%s"\\n' "$BIN/td" "$DIR"
+show_line "       codex mcp add clank-together -- \\"$BIN/td\\" mcp --workspace \\"$DIR\\""
 echo '     Open a new terminal (restart any existing AI session), then run:'
-printf '       cd "%s" && codex\\n' "$DIR"
+show_line "       cd \\"$DIR\\" && codex"
 echo '     Type /mcp and confirm clank-together is connected.'
-echo
-echo '     OTHER AI CLIENTS'
+show_line ''
+show_line '     OTHER AI CLIENTS' "$WHITE"
 echo '     Ask your AI: "Install the clank-together MCP server using the configuration'
 echo '     below. Keep its workspace path exactly as shown and preserve my other MCP'
 echo '     servers. Tell me if you need permission or a restart to finish setup."'
 echo '     If your AI cannot edit its settings, add this configuration manually.'
-echo
-sed -n '/^{/,/^}/p' "$CONNECT_LOG" | sed 's/^/     /'
-echo
-line "$CYAN" '  --------------------------------------------------------------------------'
-echo
-line "$YELLOW" '  2. SEND THIS TO YOUR AI'
-echo
+show_line ''
+json() { printf '"%s"' "$(printf '%s' "$1" | sed 's/\\\\/\\\\\\\\/g; s/"/\\\\"/g')"; }
+echo '     {'
+echo '       "mcpServers": {'
+echo '         "clank-together": {'
+printf '           "command": %s,\\n' "$(json "$BIN/td")"
+printf '           "args": ["mcp", "--workspace", %s]\\n' "$(json "$DIR")"
+echo '         }'
+echo '       }'
+echo '     }'
+show_line ''
+show_line '  --------------------------------------------------------------------------' "$GRAY"
+show_line ''
+show_line '  2. SEND THIS TO YOUR AI' "$YELLOW"
+show_line ''
 echo '     Paste this message into your AI:'
-echo
+show_line ''
 cat <<'RODECOMP_PROMPT'
 ${PROMPT_LINES.map((line) => '     ' + line).join('\n')}
 RODECOMP_PROMPT
-echo
+show_line ''
 echo '     Leave your AI running. To stop, stop the AI session.'
-echo
-line "$CYAN" '  ============================================================================'
-printf '  Guide: %s/#/guide\\n' "$SERVER"
-echo
-[ "$compiler_ready$connect_ready" = 11 ] || exit 1
+show_line ''
+show_line '  ============================================================================' "$GRAY"
+echo "  Guide: $SERVER/#/guide"
+show_line ''
+[ "$compiler_ready$connect_ready" = 11 ] || { echo "Installation incomplete. See $LOG" >&2; exit 1; }
 `;
 }
