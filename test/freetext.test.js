@@ -158,3 +158,34 @@ test('encodedLiterals rules are validated', () => {
   assert.throws(() => encodedLiteralRules([{ macro: 'X', kind: 'xor-repeating-key', keyBytes: 9 }]), /keyBytes/);
   assert.throws(() => encodedLiteralRules([{ macro: 'X', kind: 'xor-repeating-key', lengthArgument: 'yes' }]), /lengthArgument/);
 });
+
+test('a short literal the original compares as folded cmp immediates is accepted', async () => {
+  const { foldedCompareMatcher } = await import('../src/shared/freetext.js');
+  const h = (s) => Buffer.from(s.replace(/\s+/g, ''), 'hex');
+  // CRmaRes::Load: cmp dword [ecx],'#act'; jne; cmp word [ecx+4],'io'; jne; cmp byte [ecx+6],'n'; jne
+  const run = h('81 39 23616374 75 10  66 81 79 04 696f 75 08  80 79 06 6e 75 02');
+  const exe = Buffer.concat([h('90 90'), run, Buffer.from('plain data\0', 'latin1')]);
+  const inExe = (b) => exe.indexOf(b) !== -1;
+  const compared = foldedCompareMatcher(exe);
+  assert.equal(compared, foldedCompareMatcher(exe), 'built once per exe');
+  const src = (s) => `const char* s = "${s}";`;
+  assert.deepEqual(freeTextErrorsAcross({ 'a.cpp': src('#action') }, '', inExe, { comparedInCode: compared }), []);
+  assert.equal(freeTextErrorsAcross({ 'a.cpp': src('#action') }, '', inExe).length, 1, 'not accepted without the matcher');
+  assert.deepEqual(freeTextErrorsAcross({ 'a.cpp': src('plain data') }, '', inExe, { comparedInCode: compared }), [], 'plain data still accepted');
+  assert.equal(freeTextErrorsAcross({ 'a.cpp': 'const wchar_t* s = L"#a";' }, '', inExe, { comparedInCode: compared }).length, 1, 'no wide strings');
+
+  // Same chunks out of order, scattered far apart, or at non-consecutive displacements.
+  const outOfOrder = h('66 81 79 04 696f 75 08  81 39 23616374 75 10  80 79 06 6e 75 02');
+  const scattered = Buffer.concat([h('81 39 23616374'), Buffer.alloc(64, 0x90), h('66 81 79 04 696f'), Buffer.alloc(64, 0x90), h('80 79 06 6e')]);
+  const wrongDisp = h('81 39 23616374 75 10  66 81 79 08 696f 75 08  80 79 0a 6e 75 02');
+  const otherBase = h('81 39 23616374 75 10  66 81 7a 04 696f 75 08  80 79 06 6e 75 02');
+  for (const buf of [outOfOrder, scattered, wrongDisp, otherBase]) assert.equal(foldedCompareMatcher(buf)(Buffer.from('#action')), false, buf.toString('hex'));
+  assert.equal(compared(Buffer.from('#actio')), false, 'a prefix of the run is not the compared text');
+
+  // 20 bytes as five dword compares: still over the bound.
+  const long = Buffer.from('ABCDEFGHIJKLMNOPQRST');
+  const longRun = Buffer.concat([0, 4, 8, 12, 16].map((d) => Buffer.concat([h('81 79'), Buffer.from([d]), long.subarray(d, d + 4)])));
+  assert.equal(foldedCompareMatcher(longRun)(long), false);
+  assert.equal(foldedCompareMatcher(longRun)(long.subarray(0, 16)), false, 'nor its prefix: the run compares more');
+  assert.equal(foldedCompareMatcher(longRun.subarray(0, 28))(long.subarray(0, 16)), true, '16 bytes are within bounds');
+});

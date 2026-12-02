@@ -195,6 +195,91 @@ function inOriginalEncoded(s, rules, inOriginal) {
   return inOriginal(encoded) || chunks(encoded).every((c) => inOriginal(c));
 }
 
+// Short string compares MSVC folds into immediates: `strcmp(tok, "#action")` becomes
+// cmp dword [reg+0], "#act" / cmp word [reg+4], "io" / cmp byte [reg+6], "n", so the text is never
+// data. A literal of at most FOLDED_MAX bytes is accepted when its chunks (4/2/1, in order) are the
+// immediates of a run of such cmps on one base at consecutive displacements, each within
+// FOLDED_GAP bytes of the previous (room for the jne between them).
+const FOLDED_MAX = 16;
+const FOLDED_GAP = 8;
+const foldedCache = new WeakMap();
+
+// Every cmp r/m, imm (80 /7 ib, 66 81 /7 iw, 81 /7 id) with a memory operand that starts in `ranges`,
+// decoded at every byte offset (code is not linearly disassembled): { at, end, base, disp, imm }.
+function immediateCompares(buf, ranges) {
+  const out = [];
+  for (const [from, to] of ranges) {
+    for (let at = from; at < to - 2; at++) {
+      let p = at;
+      let size;
+      if (buf[p] === 0x80) size = 1;
+      else if (buf[p] === 0x81) size = 4;
+      else if (buf[p] === 0x66 && buf[p + 1] === 0x81) { size = 2; p++; }
+      else continue;
+      const modrm = buf[++p];
+      const mod = modrm >> 6;
+      const rm = modrm & 7;
+      if (((modrm >> 3) & 7) !== 7 || mod === 3 || (mod === 0 && rm === 5)) continue;
+      p++;
+      let base = rm;
+      if (rm === 4) {
+        base = 0x100 | buf[p++];
+        if (mod === 0 && (base & 7) === 5) continue;
+      }
+      let disp = 0;
+      if (mod === 1) { disp = (buf[p] << 24) >> 24; p += 1; }
+      else if (mod === 2) { if (p + 4 > to) continue; disp = buf.readInt32LE(p); p += 4; }
+      const end = p + size;
+      if (end > to) continue;
+      out.push({ at, end, base, disp, imm: buf.subarray(p, end) });
+    }
+  }
+  return out;
+}
+
+/**
+ * Whether `bytes` (at most FOLDED_MAX) are compared as a run of cmp immediates in the code `ranges`
+ * of `buf` (file offsets [from, to), default the whole buffer). Built once per buffer and cached.
+ * @returns {(bytes: Buffer) => boolean}
+ */
+export function foldedCompareMatcher(buf, ranges = [[0, buf.length]]) {
+  let match = foldedCache.get(buf);
+  if (match) return match;
+  const cmps = immediateCompares(buf, ranges);
+  const byImm = new Map();
+  cmps.forEach((c, i) => {
+    const key = c.imm.toString('hex');
+    if (!byImm.has(key)) byImm.set(key, []);
+    byImm.get(key).push(i);
+  });
+  // c continues the run ending with prev: same base, next displacement, right after it.
+  const follows = (prev, c) => c.at >= prev.end && c.at <= prev.end + FOLDED_GAP && c.base === prev.base && c.disp === prev.disp + prev.imm.length;
+  const continued = (i) => {
+    for (let j = i + 1; j < cmps.length && cmps[j].at <= cmps[i].end + FOLDED_GAP; j++) if (follows(cmps[i], cmps[j])) return true;
+    return false;
+  };
+  const preceded = (i) => {
+    // 11: the longest cmp form (81 /7 with SIB, disp32 and imm32).
+    for (let j = i - 1; j >= 0 && cmps[j].at >= cmps[i].at - FOLDED_GAP - 11; j--) if (follows(cmps[j], cmps[i])) return true;
+    return false;
+  };
+  // The whole run must be the literal: a run that goes on (or starts earlier) compares a longer text.
+  match = (bytes) => {
+    if (bytes.length === 0 || bytes.length > FOLDED_MAX) return false;
+    const want = chunks(bytes);
+    const next = (i, k) => {
+      if (k === want.length) return !continued(i);
+      for (let j = i + 1; j < cmps.length && cmps[j].at <= cmps[i].end + FOLDED_GAP; j++) {
+        if (follows(cmps[i], cmps[j]) && cmps[j].imm.equals(want[k]) && next(j, k + 1)) return true;
+      }
+      return false;
+    };
+    return (byImm.get(want[0].toString('hex')) ?? []).some((i) => !preceded(i) && next(i, 1));
+  };
+  foldedCache.set(buf, match);
+  return match;
+}
+
 const SIMPLE_ESCAPES = { n: '\n', t: '\t', r: '\r', a: '\x07', b: '\b', f: '\f', v: '\v', '\\': '\\', "'": "'", '"': '"', '?': '?' };
 
 // The decoded value of a "..." or '...' literal starting at its quote, and the index after it.
@@ -290,14 +375,14 @@ export function freeTextErrors(text, baseText, inOriginal, charset = null, encod
  * comments and strings may move from one submitted file to another, each base occurrence once.
  * @returns {{file: string, line: number, message: string}[]}
  */
-export function freeTextErrorsAcross(files, pooledBase, inOriginal, { charsetForFile = () => null, baseFiles = null, encoded = new Map(), vmLiterals = new Set(), vendored = {} } = {}) {
+export function freeTextErrorsAcross(files, pooledBase, inOriginal, { charsetForFile = () => null, baseFiles = null, encoded = new Map(), vmLiterals = new Set(), vendored = {}, comparedInCode = () => false } = {}) {
   const bases = baseFiles ? Object.entries(baseFiles).filter(([, text]) => text !== null).map(([file, text]) => scanText(text, charsetForFile(file))) : [scanText(pooledBase)];
   const pool = { comments: counts(bases.flatMap((base) => base.comments.map((c) => c.text.trim()))), strings: counts(bases.flatMap((base) => base.strings.map(stringKey))) };
   const errors = [];
   for (const [file, text] of Object.entries(files)) {
     if (typeof text !== 'string') continue;
     const pinned = isPinnedVendored(file, text, vendored);
-    for (const e of checkText(scanText(text, charsetForFile(file)), pool, inOriginal, encoded, vmLiterals, pinned)) errors.push({ file, ...e });
+    for (const e of checkText(scanText(text, charsetForFile(file)), pool, inOriginal, encoded, vmLiterals, pinned, comparedInCode)) errors.push({ file, ...e });
   }
   return errors;
 }
@@ -307,7 +392,8 @@ export function freeTextErrorsAcross(files, pooledBase, inOriginal, { charsetFor
 // vendored: a file of an upstream library the project bundles, unchanged apart from annotation
 // lines (data/decomp.json vendored: { path: sha256 of the file without them }); its upstream
 // comments and strings stay, since no contributor wrote them.
-function checkText(now, base, inOriginal, encoded, vmLiterals = new Set(), vendored = false) {
+// comparedInCode: foldedCompareMatcher over the original's code, asked for narrow literals only.
+function checkText(now, base, inOriginal, encoded, vmLiterals = new Set(), vendored = false, comparedInCode = () => false) {
   const errors = [];
   const baseComments = base.comments instanceof Map ? base.comments : counts(base.comments.map((c) => c.text.trim()));
   for (const c of now.comments) {
@@ -331,7 +417,7 @@ function checkText(now, base, inOriginal, encoded, vmLiterals = new Set(), vendo
     }
     if (s.linkage && LINKAGE.has(s.text)) continue;
     const whole = Buffer.concat(s.pieces);
-    if (inOriginal(whole) || (s.pieces.length > 1 && s.pieces.every((p) => inOriginal(p))) || inOriginalEncoded(s, encoded, inOriginal) || (!s.wide && vmLiterals.has(s.text))) continue;
+    if (inOriginal(whole) || (s.pieces.length > 1 && s.pieces.every((p) => inOriginal(p))) || inOriginalEncoded(s, encoded, inOriginal) || (!s.wide && (vmLiterals.has(s.text) || comparedInCode(whole)))) continue;
     errors.push({ line: s.line, message: "this string literal does not occur in the original executable; submissions may only use the original's strings" });
   }
   return errors;

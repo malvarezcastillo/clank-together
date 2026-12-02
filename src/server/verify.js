@@ -7,7 +7,7 @@ import { createHash } from 'node:crypto';
 import { gzipSync, gunzipSync } from 'node:zlib';
 import { lintAnnotations } from '../shared/annotations.js';
 import { lintSubmission, movedFrom } from '../shared/lint.js';
-import { freeTextErrorsAcross, executionCharset, encodedLiteralRules, isPinnedVendored, VIRTUALIZED_RE } from '../shared/freetext.js';
+import { freeTextErrorsAcross, executionCharset, encodedLiteralRules, isPinnedVendored, VIRTUALIZED_RE, foldedCompareMatcher } from '../shared/freetext.js';
 import { offsetErrors } from '../shared/offsets.js';
 import { unannotatedErrors } from '../shared/unannotated.js';
 import { checkUnits, inputsCurrent } from '../shared/check.js';
@@ -568,11 +568,15 @@ export class Verifier {
    * FUNCTION/STUB or INLINED (unannotated.js).
    */
   freeTextGate(files, baseCommit) {
-    const exe = this.getPe().buf;
+    const pe = this.getPe();
+    const exe = pe.buf;
     const inOriginal = (bytes) => exe.indexOf(bytes) !== -1;
+    // Executable sections (IMAGE_SCN_CNT_CODE | IMAGE_SCN_MEM_EXECUTE), as file offsets.
+    const code = pe.sections.filter((s) => s.characteristics & 0x20000020).map((s) => [s.rawPtr, s.rawPtr + Math.min(s.rawSize, s.virtualSize || s.rawSize)]);
+    const comparedInCode = foldedCompareMatcher(exe, code);
     const baseFiles = Object.fromEntries(this.repo.showMany(baseCommit, Object.keys(files)));
     const charsetForFile = (file) => executionCharset(unitSettings(this.project, file).cflags);
-    const errors = freeTextErrorsAcross(files, '', inOriginal, { baseFiles, charsetForFile, encoded: encodedLiteralRules(this.project.encodedLiterals), vmLiterals: new Set(this.project.vmLiterals), vendored: this.project.vendored });
+    const errors = freeTextErrorsAcross(files, '', inOriginal, { baseFiles, charsetForFile, encoded: encodedLiteralRules(this.project.encodedLiterals), vmLiterals: new Set(this.project.vmLiterals), vendored: this.project.vendored, comparedInCode });
     for (const [to, from] of movedFrom(files, (f) => baseFiles[f] == null)) baseFiles[to] = baseFiles[from];
     if (this.project.offsetAnnotations !== true) return errors;
     const v = this.store.currentVersion();
