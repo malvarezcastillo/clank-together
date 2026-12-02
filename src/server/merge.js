@@ -701,9 +701,13 @@ export class Merger {
       // An imported sub_<address> is a placeholder, not a curated symbol name.
       if (f.demangled) this.store.run(`UPDATE symbols SET name = ? WHERE id = ?
         AND (name IS NULL OR lower(name) = printf('sub_%x', ?) OR lower(name) = printf('sub_%08x', ?))`, f.demangled, f.id, f.addr, f.addr);
-      // A function annotated in the unit itself belongs to it, also after a move to another file;
-      // one defined in a header keeps the unit it has (any includer compiles it).
-      this.store.run('UPDATE symbols SET unit = ? WHERE id = ? AND (unit IS NULL OR ? = ?)', unit, f.id, f.file ?? null, unit);
+      // A function annotated in the unit itself belongs to it, also after a move to another file.
+      // One defined in a header keeps the unit it has while that unit can still compile it; a unit
+      // that main deleted or that no longer includes the header gives way to this check's unit.
+      const current = this.store.get('SELECT unit FROM symbols WHERE id = ?', f.id)?.unit ?? null;
+      if (current !== unit && (!current || f.file === unit || (f.file && !isUnit(f.file) && this.headerUnitIsStale(current, f.file, commit)))) {
+        this.store.run('UPDATE symbols SET unit = ? WHERE id = ?', unit, f.id);
+      }
       if (f.status === STATUS.EXACT || f.status === STATUS.UNRESOLVED) finishMatched(this.store, f.id, `${f.id} matches on main as of ${commit.slice(0, 10)}; this attempt is no longer needed`);
     }
     this.clearRemovedStatuses(check, commit, userId);
@@ -725,6 +729,17 @@ export class Merger {
       const { symbol } = this.store.ensureSymbol({ kind, versionId: v.id, addr: u.addr, userId });
       this.store.run('UPDATE symbols SET decorated = ? WHERE id = ? AND decorated IS NULL', u.decorated, symbol.id);
     }
+  }
+
+  /**
+   * Whether `unit`, the recorded owner of a function defined in `header`, can no longer compile it
+   * at `commit`: it is no unit, main deleted it, or its recorded includes leave out the header.
+   * A unit no merge has compiled yet has no recorded includes and keeps the function.
+   */
+  headerUnitIsStale(unit, header, commit) {
+    if (!isUnit(unit) || this.repo.size(commit, unit) === null) return true;
+    if (!this.store.get('SELECT 1 FROM unit_deps WHERE unit = ? LIMIT 1', unit)) return false;
+    return !this.store.get('SELECT 1 FROM unit_deps WHERE unit = ? AND header = ?', unit, header);
   }
 
   /**

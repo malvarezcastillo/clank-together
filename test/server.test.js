@@ -533,7 +533,7 @@ test('a function moved to another unit follows its annotation on merge', () => {
   const v = ctx.store.currentVersion();
   const id = ctx.store.ensureSymbol({ kind: 'function', versionId: v.id, addr: 0x401740, size: 8, unit: 'src/mv_old.cpp' }).symbol.id;
   const hid = ctx.store.ensureSymbol({ kind: 'function', versionId: v.id, addr: 0x401750, size: 8, unit: 'src/mv_old.cpp' }).symbol.id;
-  ctx.repo.commitFiles({ 'src/mv_new.cpp': `// FUNCTION: ${id}\nint mv() { return 1; }\n` }, 'move fixture', 'test <test@example.invalid>');
+  ctx.repo.commitFiles({ 'src/mv_old.cpp': 'int mvOld() { return 0; }\n', 'src/mv_new.cpp': `// FUNCTION: ${id}\nint mv() { return 1; }\n` }, 'move fixture', 'test <test@example.invalid>');
   const rec = { conflicts: [], unknown: [], learned: [], learnedAddresses: [] };
   const fn = (fid, file) => ({ id: fid, file, status: STATUS.MISMATCH, score: 0.5, relocations: [], size: { ours: 8, original: 8 } });
   ctx.merger.applyCheckToDatabase({ units: [{ file: 'src/mv_new.cpp', compiled: true, includes: [], bindings: {}, functions: [fn(id, 'src/mv_new.cpp'), fn(hid, 'src/mv.h')] }] }, rec, ctx.repo.head(), null);
@@ -541,6 +541,23 @@ test('a function moved to another unit follows its annotation on merge', () => {
   assert.equal(unitOf(id), 'src/mv_new.cpp', 'the unit holding // FUNCTION: is the unit');
   assert.equal(unitOf(hid), 'src/mv_old.cpp', 'a header function keeps its unit');
   assert.ok(ctx.tasks.allowedPaths({ id, unit: unitOf(id) }).includes('src/mv_new.cpp'));
+});
+
+test('a header function leaves a unit that was deleted or no longer includes its header', () => {
+  const v = ctx.store.currentVersion();
+  const sym = (addr, unit) => ctx.store.ensureSymbol({ kind: 'function', versionId: v.id, addr, size: 8, unit }).symbol.id;
+  const gone = sym(0x401760, 'src/hs_gone.cpp');
+  const dropped = sym(0x401770, 'src/hs_dropped.cpp');
+  const kept = sym(0x401780, 'src/hs_kept.cpp');
+  ctx.repo.commitFiles({ 'src/hs_dropped.cpp': 'int a() { return 0; }\n', 'src/hs_kept.cpp': 'int b() { return 0; }\n', 'src/hs_new.cpp': 'int c() { return 0; }\n' }, 'header unit fixture', 'test <test@example.invalid>');
+  ctx.store.run(`INSERT OR IGNORE INTO unit_deps (unit, header) VALUES ('src/hs_dropped.cpp', 'src/other.h'), ('src/hs_kept.cpp', 'src/hs.h')`);
+  const rec = { conflicts: [], unknown: [], learned: [], learnedAddresses: [] };
+  const fn = (fid) => ({ id: fid, file: 'src/hs.h', status: STATUS.MISMATCH, score: 0.5, relocations: [], size: { ours: 8, original: 8 } });
+  ctx.merger.applyCheckToDatabase({ units: [{ file: 'src/hs_new.cpp', compiled: true, includes: ['src/hs.h'], bindings: {}, functions: [fn(gone), fn(dropped), fn(kept)] }] }, rec, ctx.repo.head(), null);
+  const unitOf = (x) => ctx.store.get('SELECT unit FROM symbols WHERE id = ?', x).unit;
+  assert.equal(unitOf(gone), 'src/hs_new.cpp', 'a deleted unit gives way');
+  assert.equal(unitOf(dropped), 'src/hs_new.cpp', 'a unit that no longer includes the header gives way');
+  assert.equal(unitOf(kept), 'src/hs_kept.cpp', 'a unit that still includes the header keeps it');
 });
 
 // A merged function stays done when main's build of it stops being byte-identical (a compiler flag
