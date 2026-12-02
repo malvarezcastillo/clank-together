@@ -852,8 +852,10 @@ export class Verifier {
   }
 
   /** Functions that match on main but would no longer match with this change. `moves` (new path ->
-   * old path) counts a moved unit's functions, still recorded under the old path, as compiled. */
-  regressions(check, files = {}, moves = new Map()) {
+   * old path) counts a moved unit's functions, still recorded under the old path, as compiled.
+   * `revised` are the functions the submission itself revises: they go to peer review, so a lower
+   * score there is for reviewers to judge, not a regression; losing an exact match still is. */
+  regressions(check, files = {}, moves = new Map(), revised = new Set()) {
     const results = new Map([...bestResults(check)].map(([id, b]) => [id, b.f]));
     const compiledFiles = new Set(check.units.flatMap((u) => (moves.has(u.file) ? [u.file, moves.get(u.file)] : [u.file])));
     const out = [];
@@ -868,7 +870,7 @@ export class Verifier {
       // A peer-confirmed function whose compiled code moves away from the original was not seen by
       // its reviewers. Closer to it is fine (a header layout fix in another unit): it keeps its
       // confirmation, and the merge records the better score.
-      else if (row.confirmed && now_.status === STATUS.MISMATCH && now_.score < row.score - 1e-4) {
+      else if (row.confirmed && !revised.has(row.symbol_id) && now_.status === STATUS.MISMATCH && now_.score < row.score - 1e-4) {
         out.push({ id: row.symbol_id, file: row.file, was: 'peer-confirmed', now: `changed (score ${(row.score * 100).toFixed(1)}% -> ${(now_.score * 100).toFixed(1)}%)` });
       }
     }
@@ -1260,7 +1262,7 @@ export class Verifier {
     // with other template arguments: judge it by its best copy, as main records it (bestResults).
     const best = bestResults(check).get(targetId);
     const target = best ? { ...best.f, file: best.unit } : undefined;
-    const regressions = failed.length || allowRegressions ? [] : this.regressions(check, files);
+    const regressions = failed.length || allowRegressions ? [] : this.regressions(check, files, new Map(), new Set([targetId]));
 
     feedback.target = target ?? null;
     feedback.annotationErrors = annErrors;

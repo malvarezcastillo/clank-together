@@ -405,10 +405,14 @@ test('the last admin cannot be revoked or demoted; only admins grant credits, wh
 
 test('an admin accepts a batch sent back only for lower scores; it merges past the regression check', async () => {
   ctx.store.run(`INSERT INTO func_status (symbol_id, file, status, score, commit_hash, updated_at, confirmed) VALUES ('fn_00002', 'src/a.cpp', 'mismatch', 0.8, 'x', 0, 1)`);
-  const lower = { annotationErrors: [], units: [{ file: 'src/a.cpp', compiled: true, lintErrors: [], functions: [{ id: 'fn_00002', status: STATUS.MISMATCH, score: 0.7, relocations: [] }], unannotated: [] }] };
+  const lower = { annotationErrors: [], units: [{ file: 'src/a.cpp', compiled: true, lintErrors: [], functions: [
+    { id: 'fn_00002', status: STATUS.MISMATCH, score: 0.7, relocations: [] },
+    { id: 'fn_00003', status: STATUS.MISMATCH, score: 0.5, relocations: [] },
+  ], unannotated: [] }] };
   const rec = { conflicts: [], unknown: [], learned: [] };
-  const ev = (allowRegressions) => ctx.verifier.evaluate({ check: lower, rec, targetId: 'fn_00002', files: { 'src/a.cpp': '' }, changedHeaders: [], allowRegressions });
-  assert.equal(ev(false).state, 'needs_cleanup', 'a lower score of a confirmed function is a regression');
+  const ev = (allowRegressions, targetId = 'fn_00003') => ctx.verifier.evaluate({ check: lower, rec, targetId, files: { 'src/a.cpp': '' }, changedHeaders: [], allowRegressions });
+  assert.equal(ev(false).state, 'needs_cleanup', 'a lower score of a confirmed neighbour is a regression');
+  assert.equal(ev(false, 'fn_00002').state, 'peer_review', 'the revised function itself goes to its reviewers');
   assert.equal(ev(true).state, 'peer_review', 'accepted: judged like any other mismatch');
   ctx.store.run(`DELETE FROM func_status`);
 
@@ -1710,13 +1714,15 @@ test('revisions: merged functions of a claimed region are reviewed again; the ta
     assert.equal(kept.state, 'peer_review', JSON.stringify(kept));
     await call('POST', `/api/attempts/${kept.attemptId}/withdraw`, {}, author);
 
-    // A revision that moves a confirmed function away from the original goes back.
+    // A revision that moves a confirmed function away from the original goes to its reviewers again:
+    // a faithful rewrite may score lower, and judging that is what peer review is for.
     const worse = await submit([taskA], onMain.replace('return 1;', 'int worse = 1; return worse;'));
     assert.equal(worse.status, 200, JSON.stringify(worse.body));
     assert.equal(worse.body.attempts[0].competing, true);
-    assert.match((await settle(worse.body.batchId)).functions[0].summary, /breaks 1 function/);
+    const worseFn = (await settle(worse.body.batchId)).functions[0];
+    assert.equal(worseFn.state, 'peer_review', JSON.stringify(worseFn));
+    await call('POST', `/api/attempts/${worseFn.attemptId}/withdraw`, {}, author);
     assert.equal(ctx.tasks.get(taskA).state, 'done');
-
     // Rewriting a merged function the submission does not list is refused: it would merge unreviewed.
     const better = onMain.replace('return 1;', 'int better = 1; return better;');
     const riding = await submit([taskA], better.replace('return 2;', 'int two = 2; return two;'));
