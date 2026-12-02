@@ -117,6 +117,7 @@ function printImprovable(r, json) {
   const notes = [];
   if (r.hidden?.inFlight) notes.push(`${r.hidden.inFlight} already on their way to main`);
   if (r.hidden?.relocOnly) notes.push(`${r.hidden.relocOnly} whose code already matches (only a reference the original has no relocation for differs; --all shows them)`);
+  if (r.hidden?.virtualized) notes.push(`${r.hidden.virtualized} marked // VIRTUALIZED: (maintainer-only)`);
   console.log(`\n${shown} ${r.by === 'unit' ? 'files' : 'functions'}${notes.length ? `; not listed: ${notes.join(', ')}` : ''}`);
   if (r.items.length) console.log('next: td region claim <file>, td check <file>, improve, then td submit <taskIds> --files <file> (a revision: peer reviewed, main stays as it is if it goes back)');
 }

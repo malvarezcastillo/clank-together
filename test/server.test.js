@@ -2539,7 +2539,7 @@ test('skip attempt details expose original identity without inventing a compiled
   }
 });
 
-test('improvable: merged functions that still differ, lowest score first; in-flight, reloc-only, skipped and tiny ones left out', async () => {
+test('improvable: merged functions that still differ, lowest score first; in-flight, reloc-only, virtualized, skipped and tiny ones left out', async () => {
   const token = await activeUser('impuser');
   const v = ctx.store.currentVersion();
   const unitA = 'src/imp/a.cpp';
@@ -2554,20 +2554,22 @@ test('improvable: merged functions that still differ, lowest score first; in-fli
   const flying = mk(0x415700, 200, unitA);
   const skipped = mk(0x415800, 200, unitA);
   const relocOnlyFn = mk(0x415900, 200, unitB);
+  const virtualized = mk(0x415a00, 200, unitA);
   ctx.tasks.generate();
   ctx.store.run(`UPDATE symbols SET skip_reason = 'compiler_generated' WHERE id = ?`, skipped);
   const ann = (ids) => ids.map((id, i) => `// FUNCTION: ${id}\nint imp${id.slice(3)}_${i}() { return ${i}; }\n`).join('');
-  ctx.repo.commitFiles({ [unitA]: ann([low, lowSmall, flying, skipped]), [unitB]: ann([mid, high, exact, tiny, relocOnlyFn]) }, 'improvable fixture', 'test <test@example.invalid>');
+  const virt = `// FUNCTION: ${virtualized}\n// VIRTUALIZED: emulated 0x01000800\nint impVirt() { return 0; }\n`;
+  ctx.repo.commitFiles({ [unitA]: ann([low, lowSmall, flying, skipped]) + virt, [unitB]: ann([mid, high, exact, tiny, relocOnlyFn]) }, 'improvable fixture', 'test <test@example.invalid>');
   const fn = (id, status, score, extra = {}) => ({ id, status, score, relocations: [], diffRegions: [], size: { ours: 8, original: 8 }, ...extra });
   const noReloc = [{ offset: 2, symbol: '??_7X@@6B@', ok: false, reason: NO_BASE_RELOC }];
   ctx.merger.applyCheckToDatabase({
     units: [
-      { file: unitA, compiled: true, includes: [], bindings: {}, functions: [fn(low, STATUS.MISMATCH, 0.1), fn(lowSmall, STATUS.MISMATCH, 0.1), fn(flying, STATUS.MISMATCH, 0.05), fn(skipped, STATUS.MISMATCH, 0.01)] },
+      { file: unitA, compiled: true, includes: [], bindings: {}, functions: [fn(low, STATUS.MISMATCH, 0.1), fn(lowSmall, STATUS.MISMATCH, 0.1), fn(flying, STATUS.MISMATCH, 0.05), fn(skipped, STATUS.MISMATCH, 0.01), fn(virtualized, STATUS.MISMATCH, 0.02)] },
       { file: unitB, compiled: true, includes: [], bindings: {}, functions: [fn(mid, STATUS.MISMATCH, 0.3), fn(high, STATUS.MISMATCH, 0.9), fn(exact, STATUS.EXACT, 1), fn(tiny, STATUS.MISMATCH, 0.2), fn(relocOnlyFn, STATUS.MISMATCH, 0.43, { relocations: noReloc })] },
     ],
   }, { conflicts: [], unknown: [], learned: [], learnedAddresses: [] }, ctx.repo.head(), null);
   const taskOf = (sym) => ctx.store.get('SELECT id FROM tasks WHERE symbol_id = ?', sym).id;
-  ctx.store.run(`UPDATE tasks SET state = 'done' WHERE symbol_id IN (?, ?, ?, ?, ?, ?, ?, ?)`, low, lowSmall, mid, high, exact, tiny, flying, relocOnlyFn);
+  ctx.store.run(`UPDATE tasks SET state = 'done' WHERE symbol_id IN (?, ?, ?, ?, ?, ?, ?, ?, ?)`, low, lowSmall, mid, high, exact, tiny, flying, relocOnlyFn, virtualized);
   const author = ctx.accounts.byName('impuser').id;
   const batch = Number(ctx.store.run(`INSERT INTO batches (user_id, base_commit, files_json, state, created_at) VALUES (?, ?, '{}', 'open', ?)`, author, ctx.repo.head(), now()).lastInsertRowid);
   ctx.store.run(`INSERT INTO attempts (task_id, user_id, base_commit, files_json, state, batch_id, created_at) VALUES (?, ?, ?, '{}', 'peer_review', ?, ?)`, taskOf(flying), author, ctx.repo.head(), batch, now());
@@ -2580,7 +2582,7 @@ test('improvable: merged functions that still differ, lowest score first; in-fli
   try {
     const d = await list('');
     assert.deepEqual(d.items.map((f) => f.symbol), [low, lowSmall, mid], 'lowest score first, the bigger of equal scores first; 90% and exact are above the default 60%');
-    assert.deepEqual(d.hidden, { relocOnly: 1, inFlight: 1 }, 'the candidate on its way and the reloc-only function are counted as not listed');
+    assert.deepEqual(d.hidden, { relocOnly: 1, inFlight: 1, virtualized: 1 }, 'the candidate on its way, the reloc-only and the VIRTUALIZED function are counted as not listed');
     assert.equal(d.items[0].taskId, taskOf(low));
     assert.ok(d.guidance, 'work responses carry the project policy');
 
@@ -2590,7 +2592,7 @@ test('improvable: merged functions that still differ, lowest score first; in-fli
     assert.equal(all.items.find((f) => f.symbol === relocOnlyFn).relocOnly, true);
 
     const units = await list('by=unit&maxScore=1');
-    assert.deepEqual(units.items.map((u) => [u.unit, u.below]), [[unitA, 2], [unitB, 2]], 'files ordered by their lowest function');
+    assert.deepEqual(units.items.map((u) => [u.unit, u.below]), [[unitA, 2], [unitB, 2]], 'files ordered by their lowest function; the VIRTUALIZED one is not counted');
     assert.equal(units.items[0].minScore, 0.1);
 
     assert.equal((await call('GET', '/api/improvable?maxScore=2', null, token)).status, 400);

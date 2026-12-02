@@ -7,6 +7,7 @@ import { hex } from '../shared/annotations.js';
 import { groupFor } from './grouping.js';
 import { normalizeRepoPath } from '../shared/lint.js';
 import { settleBatch, LIVE_STATES, dropMergeData } from './batches.js';
+import { virtualizedFunctions } from '../shared/virtualized.js';
 
 // Why a function needs no decompilation (a "no decompile" claim).
 export const SKIP_CATEGORIES = {
@@ -84,13 +85,14 @@ export class Tasks {
   /**
    * Functions on main that still differ from the original, lowest score first: work anyone may
    * take as a revision (claim the file, improve the function, submit). Counted functions only,
-   * none with a candidate already on its way, and none whose bytes already match (only a
-   * reference the original keeps without a relocation differs: no source change fixes those).
+   * none with a candidate already on its way, none marked // VIRTUALIZED: on main (maintainer-only,
+   * the score cannot judge them), and none whose bytes already match (only a reference the
+   * original keeps without a relocation differs: no source change fixes those).
    * `by: 'unit'` groups them per source file, the unit of a region claim.
    */
   improvable({ maxScore = 0.6, minSize = 16, prefix = null, by = 'function', sort = 'score', limit = 50, offset = 0, includeRelocOnly = false } = {}) {
     const v = this.store.currentVersion();
-    if (!v) return { by, items: [], total: 0, hidden: { relocOnly: 0, inFlight: 0 } };
+    if (!v) return { by, items: [], total: 0, hidden: { relocOnly: 0, inFlight: 0, virtualized: 0 } };
     // Named parameters: the fragments below are combined in several queries.
     const p = { $version: v.id, $maxScore: maxScore, $minSize: minSize };
     const live = LIVE_STATES.map((s, i) => {
@@ -110,8 +112,17 @@ export class Tasks {
          JOIN tasks t ON t.symbol_id = s.id
         WHERE ${where.join(' AND ')}`;
     const inFlight = `EXISTS (SELECT 1 FROM attempts x WHERE x.task_id = t.id AND x.state IN (${live.join(', ')}))`;
-    const hidden = this.store.get(`SELECT COALESCE(SUM(fs.reloc_only = 1 AND NOT ${inFlight}), 0) AS relocOnly, COALESCE(SUM(${inFlight}), 0) AS inFlight ${base}`, p);
-    const keep = `NOT ${inFlight}${includeRelocOnly ? '' : ' AND fs.reloc_only = 0'}`;
+    const virt = this.virtualizedOnMain().map((id, i) => {
+      p[`$virt${i}`] = id;
+      return `$virt${i}`;
+    });
+    const isVirt = virt.length ? `s.id IN (${virt.join(', ')})` : '0';
+    const hidden = this.store.get(
+      `SELECT COALESCE(SUM(fs.reloc_only = 1 AND NOT ${isVirt} AND NOT ${inFlight}), 0) AS relocOnly,
+              COALESCE(SUM(NOT ${isVirt} AND ${inFlight}), 0) AS inFlight, COALESCE(SUM(${isVirt}), 0) AS virtualized ${base}`,
+      p,
+    );
+    const keep = `NOT ${isVirt} AND NOT ${inFlight}${includeRelocOnly ? '' : ' AND fs.reloc_only = 0'}`;
     const paged = { ...p, $limit: Math.min(Math.max(limit, 1), 500), $offset: Math.max(offset, 0) };
     const claimants = (unit) =>
       this.store.all(
@@ -145,6 +156,23 @@ export class Tasks {
       return { ...r, addr: r.addr != null ? '0x' + hex(r.addr) : null, confirmed: r.confirmed === 1, relocOnly: r.relocOnly === 1, claimedBy: byUnit.get(r.unit) };
     });
     return { by, items, total, hidden };
+  }
+
+  /** Ids of the functions marked // VIRTUALIZED: on main, cached per head commit. */
+  virtualizedOnMain() {
+    const head = this.repo.head();
+    if (this.virtualizedCache?.head === head) return this.virtualizedCache.ids;
+    let hits = '';
+    try {
+      hits = this.repo.git(['grep', '-l', '-z', '-E', '^[[:space:]]*//[[:space:]]*VIRTUALIZED:', head, '--']);
+    } catch (e) {
+      if (e.status !== 1) throw e; // 1: no file has the marker
+    }
+    const files = hits.split('\0').filter((f) => f.startsWith(`${head}:`)).map((f) => f.slice(head.length + 1));
+    const ids = [];
+    for (const text of this.repo.showMany(head, files).values()) ids.push(...virtualizedFunctions(text).keys());
+    this.virtualizedCache = { head, ids };
+    return ids;
   }
 
   get(id) {
