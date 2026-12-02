@@ -525,6 +525,20 @@ test('a function compiled in several units counts with its best copy', () => {
   assert.equal(ctx.store.get('SELECT status FROM func_status WHERE symbol_id = ?', id).status, STATUS.EXACT);
 });
 
+test('a function moved to another unit follows its annotation on merge', () => {
+  const v = ctx.store.currentVersion();
+  const id = ctx.store.ensureSymbol({ kind: 'function', versionId: v.id, addr: 0x401740, size: 8, unit: 'src/mv_old.cpp' }).symbol.id;
+  const hid = ctx.store.ensureSymbol({ kind: 'function', versionId: v.id, addr: 0x401750, size: 8, unit: 'src/mv_old.cpp' }).symbol.id;
+  ctx.repo.commitFiles({ 'src/mv_new.cpp': `// FUNCTION: ${id}\nint mv() { return 1; }\n` }, 'move fixture', 'test <test@example.invalid>');
+  const rec = { conflicts: [], unknown: [], learned: [], learnedAddresses: [] };
+  const fn = (fid, file) => ({ id: fid, file, status: STATUS.MISMATCH, score: 0.5, relocations: [], size: { ours: 8, original: 8 } });
+  ctx.merger.applyCheckToDatabase({ units: [{ file: 'src/mv_new.cpp', compiled: true, includes: [], bindings: {}, functions: [fn(id, 'src/mv_new.cpp'), fn(hid, 'src/mv.h')] }] }, rec, ctx.repo.head(), null);
+  const unitOf = (x) => ctx.store.get('SELECT unit FROM symbols WHERE id = ?', x).unit;
+  assert.equal(unitOf(id), 'src/mv_new.cpp', 'the unit holding // FUNCTION: is the unit');
+  assert.equal(unitOf(hid), 'src/mv_old.cpp', 'a header function keeps its unit');
+  assert.ok(ctx.tasks.allowedPaths({ id, unit: unitOf(id) }).includes('src/mv_new.cpp'));
+});
+
 // A merged function stays done when main's build of it stops being byte-identical (a compiler flag
 // change, a shared-header edit): it was accepted on main, so it counts as confirmed, and only a
 // new byte-identical build clears that again.

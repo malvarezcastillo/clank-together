@@ -701,7 +701,9 @@ export class Merger {
       // An imported sub_<address> is a placeholder, not a curated symbol name.
       if (f.demangled) this.store.run(`UPDATE symbols SET name = ? WHERE id = ?
         AND (name IS NULL OR lower(name) = printf('sub_%x', ?) OR lower(name) = printf('sub_%08x', ?))`, f.demangled, f.id, f.addr, f.addr);
-      this.store.run('UPDATE symbols SET unit = ? WHERE id = ? AND unit IS NULL', unit, f.id);
+      // A function annotated in the unit itself belongs to it, also after a move to another file;
+      // one defined in a header keeps the unit it has (any includer compiles it).
+      this.store.run('UPDATE symbols SET unit = ? WHERE id = ? AND (unit IS NULL OR ? = ?)', unit, f.id, f.file ?? null, unit);
       if (f.status === STATUS.EXACT || f.status === STATUS.UNRESOLVED) finishMatched(this.store, f.id, `${f.id} matches on main as of ${commit.slice(0, 10)}; this attempt is no longer needed`);
     }
     this.clearRemovedStatuses(check, commit, userId);
