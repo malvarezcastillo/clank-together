@@ -138,7 +138,10 @@ for (const mode of ['compile-timeout', 'pre-timeout', 'error', 'success']) {
   test(`compiler process: ${mode} never accepts incomplete artifacts`, async (t) => {
     const { dir, cl, project } = fixture(t);
     const file = `${mode}.cpp`;
-    const [result] = await compileUnits({ jobDir: dir, units: [file], project, timeoutMs: 1000,
+    // A stub start costs a Node process start, over a second on a loaded Windows host: the deadline
+    // leaves room for both passes to start, and a mode that must not time out never comes near it.
+    const timeoutMs = mode.endsWith('timeout') ? 5000 : 60_000;
+    const [result] = await compileUnits({ jobDir: dir, units: [file], project, timeoutMs,
       runners: { stub: { type: 'wine', wine: process.execPath, clPath: cl, cache: false, slots: false } } });
     assert.equal(result.timedOut, mode.endsWith('timeout'));
     assert.equal(result.ok, mode === 'success');
