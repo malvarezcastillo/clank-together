@@ -76,7 +76,8 @@ Maintenance (maintainers: structural changes with no function tasks)
 
 Peer review (attempts that are not byte-identical; judge by reading, not by tools)
   td peer list                                attempts waiting for review
-  td peer claim [attemptId]                   claim one, prints instructions, original and submission
+  td peer claim [attemptId]                   claim one, prints instructions, original and each submitted definition
+  td peer show <attemptId> [--full]           read it again (renews your claim); --full adds the whole submitted files
   td peer verdict <attemptId> same|different --reason "..."
   td peer release <attemptId>
 `;
@@ -225,6 +226,7 @@ async function main() {
       out: { type: 'string' },
       jobs: { type: 'string' },
       'link-only': { type: 'boolean', default: false },
+      full: { type: 'boolean', default: false },
     },
   });
   const [cmd, ...args] = positionals;
@@ -404,10 +406,10 @@ connect your AI with:  td connect --workspace "${ws.dir}"`);
       const [sub, id, verdict] = args;
       if (sub === 'list') return print(await client.get('/api/peer-reviews'));
       if (sub === 'claim') return print(await client.post('/api/peer-reviews/claim', { attemptId: id ? Number(id) : undefined }));
-      if (sub === 'show') return print(await client.get(`/api/peer-reviews/${id}`));
+      if (sub === 'show') return print(await client.get(`/api/peer-reviews/${id}${values.full ? '?files=1' : ''}`));
       if (sub === 'verdict') return print(await client.post(`/api/peer-reviews/${id}/verdict`, { verdict, reason: values.reason, agentMeta: { client: 'td-cli' } }));
       if (sub === 'release') return print(await client.post(`/api/peer-reviews/${id}/release`));
-      throw new Error('usage: td peer list|claim [id]|show <id>|verdict <id> same|different --reason ...|release <id>');
+      throw new Error('usage: td peer list|claim [id]|show <id> [--full]|verdict <id> same|different --reason ...|release <id>');
     }
     case 'config': {
       // td config                    show settings (token hidden)

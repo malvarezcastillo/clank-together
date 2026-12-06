@@ -255,9 +255,15 @@ const TOOLS = [
   },
   {
     name: 'td_claim_peer_review',
-    description: 'Claim a peer review. Returns the review instructions, the original function (read it with td_disassemble and td_decompile) and the submitted code. Judge by reading only: do not compile, run td_check or diff bytes.',
+    description: 'Claim a peer review. Returns the review instructions, the original function (read it with td_disassemble and td_decompile) and each submitted definition (functions[].source). Judge by reading only: do not compile, run td_check or diff bytes.',
     inputSchema: { type: 'object', properties: { attemptId: int('attempt to review; omit for the oldest waiting one') } },
     run: async (ws, a) => ops.api(ws).post('/api/peer-reviews/claim', { attemptId: a.attemptId }),
+  },
+  {
+    name: 'td_show_peer_review',
+    description: 'Read a claimed peer review again; this renews your claim on it. fullFiles: true adds the whole submitted files, for context beyond each function\'s definition.',
+    inputSchema: { type: 'object', properties: { attemptId: int('attempt id'), fullFiles: { type: 'boolean', description: 'include the whole submitted files (can be hundreds of KB)' } }, required: ['attemptId'] },
+    run: async (ws, a) => ops.api(ws).get(`/api/peer-reviews/${a.attemptId}${a.fullFiles ? '?files=1' : ''}`),
   },
   {
     name: 'td_submit_peer_review',

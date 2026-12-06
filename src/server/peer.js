@@ -24,6 +24,18 @@ import { untrusted } from './tasks.js';
 import { hex } from '../shared/annotations.js';
 import { settleBatch, holdFor } from './batches.js';
 import { SKIP_CATEGORIES } from './tasks.js';
+import { functionRegions } from './split.js';
+
+/** The submitted definition of one function (annotations through the closing brace), or null. */
+export function definitionOf(id, files) {
+  if (!id || !files) return null;
+  for (const [file, text] of Object.entries(files)) {
+    if (text == null) continue;
+    const r = functionRegions(text)?.get(id);
+    if (r) return { file, line: r.start + 1, text: text.split('\n').slice(r.start, r.end).join('\n') };
+  }
+  return null;
+}
 
 // How many functions one review claim covers.
 const REVIEW_GROUP = 40;
@@ -151,8 +163,8 @@ export class PeerReviews {
     });
   }
 
-  /** One function to review: where the original is and how to read it. */
-  functionInfo(attemptId, v) {
+  /** One function to review: where the original is, how to read it, and its submitted definition. */
+  functionInfo(attemptId, v, files) {
     const row = this.store.get(
       `SELECT a.id, a.kind, a.skip_category, a.notes, s.id AS symbol, s.name, ad.addr, ad.size FROM attempts a JOIN tasks t ON t.id = a.task_id JOIN symbols s ON s.id = t.symbol_id
          LEFT JOIN symbol_addresses ad ON ad.symbol_id = s.id AND ad.version_id = ? WHERE a.id = ?`,
@@ -167,6 +179,7 @@ export class PeerReviews {
       size: row.size,
       annotation: `// FUNCTION: ${row.symbol}`,
       read: [`td_disassemble ${row.symbol}`, `td_decompile ${row.symbol}`],
+      source: definitionOf(row.symbol, files),
       ...(row.kind === 'skip' && { claim: { noDecompile: true, category: row.skip_category, meaning: SKIP_CATEGORIES[row.skip_category], reason: untrusted(row.notes) } }),
     };
   }
@@ -176,10 +189,22 @@ export class PeerReviews {
   }
 
   /**
-   * What a reviewer sees: the functions to compare against and the submitted code, nothing
-   * machine-judged. `attemptIds`: the functions of the batch this review covers.
+   * Extends the leases `user` still holds (all of them, or those of `attemptIds`) by a full lease
+   * from now, so reading a large review does not use up the claim. An expired lease stays expired.
    */
-  context(attemptId, attemptIds = null) {
+  renew(user, attemptIds = null) {
+    const t = now();
+    const only = attemptIds ? ` AND attempt_id IN (${attemptIds.map(() => '?').join(',')})` : '';
+    return Number(this.store.run(`UPDATE peer_leases SET expires_at = ? WHERE reviewer_id = ? AND expires_at > ?${only}`, t + this.leaseMs, user.id, t, ...(attemptIds ?? [])).changes);
+  }
+
+  /**
+   * What a reviewer sees: the functions to compare against and the submitted definition of each,
+   * nothing machine-judged. `attemptIds`: the functions of the batch this review covers.
+   * The whole submitted files (often hundreds of KB) only with `fullFiles`; otherwise their names
+   * and sizes, so a review fits a slow link and a short lease.
+   */
+  context(attemptId, attemptIds = null, { fullFiles = false } = {}) {
     const a = this.store.get('SELECT * FROM attempts WHERE id = ?', attemptId);
     if (!a) throw new HttpError(404, 'no such attempt');
     const t = this.store.get('SELECT * FROM tasks WHERE id = ?', a.task_id);
@@ -191,6 +216,7 @@ export class PeerReviews {
     );
     const batch = a.batch_id ? this.store.get('SELECT * FROM batches WHERE id = ?', a.batch_id) : null;
     const batchResult = batch?.result_json ? JSON.parse(batch.result_json) : {};
+    const files = batchResult.mergedFiles ?? this.store.attemptFiles(a);
     const ids = attemptIds ?? (a.batch_id ? this.store.all(`SELECT id FROM attempts WHERE batch_id = ? AND state = 'peer_review' ORDER BY id`, a.batch_id).map((r) => r.id) : [a.id]);
     return {
       attemptId: a.id,
@@ -198,7 +224,7 @@ export class PeerReviews {
       rejectAt: this.required, // "different" verdicts (leading by rejectMargin) that send it back
       instructions: PEER_INSTRUCTIONS,
       // Every function this review covers (one batch); give one verdict per attemptId.
-      functions: (ids.length ? ids : [a.id]).map((id) => this.functionInfo(id, v)),
+      functions: (ids.length ? ids : [a.id]).map((id) => this.functionInfo(id, v, files)),
       original: {
         symbol: s.id,
         name: s.name,
@@ -207,10 +233,13 @@ export class PeerReviews {
         size: s.size,
         read: [`td_disassemble ${s.id}`, `td_decompile ${s.id}`],
       },
-      submission: {
-        annotation: `// FUNCTION: ${s.id}`,
-        files: batchResult.mergedFiles ?? this.store.attemptFiles(a),
-      },
+      submission: fullFiles
+        ? { annotation: `// FUNCTION: ${s.id}`, files }
+        : {
+            annotation: `// FUNCTION: ${s.id}`,
+            fileSizes: Object.fromEntries(Object.entries(files ?? {}).map(([f, text]) => [f, text == null ? null : Buffer.byteLength(text)])),
+            fullFiles: `td peer show ${a.id} --files (GET /api/peer-reviews/${a.id}?files=1)`,
+          },
       leaseExpires: this.store.get('SELECT expires_at FROM peer_leases WHERE attempt_id = ? ORDER BY expires_at DESC LIMIT 1', a.id)?.expires_at ?? null,
     };
   }

@@ -12,13 +12,26 @@ export class Api {
     this.token = token;
   }
 
-  async request(method, path, body) {
-    const res = await fetch(this.server + path, {
-      method,
-      headers: { 'content-type': 'application/json', 'x-td-build': await ownBuild(), ...(this.token ? { authorization: `Bearer ${this.token}` } : {}) },
-      body: body === undefined ? undefined : JSON.stringify(body),
-    });
-    const text = await res.text();
+  async request(method, path, body, retries = method === 'GET' ? 1 : 0) {
+    let ray = null;
+    let text;
+    let res;
+    try {
+      res = await fetch(this.server + path, {
+        method,
+        headers: { 'content-type': 'application/json', 'x-td-build': await ownBuild(), ...(this.token ? { authorization: `Bearer ${this.token}` } : {}) },
+        body: body === undefined ? undefined : JSON.stringify(body),
+      });
+      ray = res.headers.get('cf-ray');
+      text = await res.text();
+    } catch (err) {
+      // A connection dropped mid-body ("terminated"): reads are safe to repeat once. The cf-ray
+      // lets a maintainer find the request in the server logs.
+      if (retries > 0) return this.request(method, path, body, retries - 1);
+      const e = new Error(`${method} ${path} failed after ${res ? 'the response started' : 'connecting'}: ${err.cause?.message ?? err.message}${ray ? ` (cf-ray ${ray})` : ''}`);
+      e.cause = err;
+      throw e;
+    }
     let data;
     try {
       data = text ? JSON.parse(text) : {};

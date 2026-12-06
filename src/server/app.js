@@ -809,7 +809,7 @@ export function createApp(ctx) {
 
   router.on('POST', '/api/tasks/heartbeat-all', ({ req }) => {
     const user = auth(req);
-    return { ...tasks.heartbeatAll(user), regions: ctx.regions.heartbeat(user) };
+    return { ...tasks.heartbeatAll(user), regions: ctx.regions.heartbeat(user), peerLeases: peers.renew(user) };
   });
 
   // --- the arcade: game credits (credits.js). Play money; humans play, from the website.
@@ -1315,9 +1315,13 @@ export function createApp(ctx) {
     return peers.claim(user, body.attemptId ? intParam(body.attemptId) : null);
   });
 
-  router.on('GET', '/api/peer-reviews/:id', ({ req, params }) => {
-    auth(req);
-    return peers.context(intParam(params.id));
+  // Reading a review renews the reader's lease on it: a slow download does not use up the claim.
+  // `?files=1` adds the whole submitted files (often hundreds of KB) to the per-function definitions.
+  router.on('GET', '/api/peer-reviews/:id', ({ req, params, query }) => {
+    const user = auth(req);
+    const id = intParam(params.id);
+    peers.renew(user, [id]);
+    return peers.context(id, null, { fullFiles: query.get('files') === '1' });
   });
 
   // A bulk review: all verdicts of a claimed group in one call.
