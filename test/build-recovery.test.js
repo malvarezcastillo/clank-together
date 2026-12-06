@@ -14,9 +14,9 @@ function fixture(t) {
     CREATE TABLE batches (id INTEGER PRIMARY KEY, user_id INTEGER, base_commit TEXT, files_json TEXT, result_json TEXT, state TEXT, kind TEXT DEFAULT 'code', cost INTEGER DEFAULT 1, finished_at INTEGER, merged_commit TEXT);
     CREATE TABLE tasks (id INTEGER PRIMARY KEY, symbol_id TEXT, state TEXT, cleanup_cycles INTEGER DEFAULT 0, updated_at INTEGER);
     CREATE TABLE attempts (id INTEGER PRIMARY KEY, task_id INTEGER, batch_id INTEGER, user_id INTEGER, state TEXT, result_json TEXT);
-    CREATE TABLE users (id INTEGER PRIMARY KEY, name TEXT);
+    CREATE TABLE users (id INTEGER PRIMARY KEY, name TEXT, role TEXT DEFAULT 'contributor');
     CREATE TABLE func_status (symbol_id TEXT PRIMARY KEY, code_hash TEXT, effective_hash TEXT);
-    INSERT INTO users VALUES (1, 'author');
+    INSERT INTO users (id, name) VALUES (1, 'author');
     INSERT INTO tasks (id, symbol_id, state) VALUES (1, 'fn_00001', 'verifying');
     INSERT INTO attempts VALUES (1, 1, 1, 1, 'verifying', '{"approvedEvidence":true}');
   `);
@@ -122,7 +122,19 @@ test('maintenance timeout queues work and baseline failure cannot appear as chan
   assert.equal(outcome.state, 'queued');
   assert.equal(f.batch().state, 'queued');
   assert.equal(JSON.parse(f.batch().result_json).buildRetry.stage, 'maintenance');
-  await assert.rejects(m.changedFunctions(analysis(true), files, 'head'), (e) => e instanceof BuildRetryError && e.diagnostic.stage === 'maintenance-baseline');
+  await assert.rejects(m.changedFunctions(analysis(false, true), files, 'head'), (e) => e instanceof BuildRetryError && e.diagnostic.stage === 'maintenance-baseline' && e.diagnostic.kind === 'timeout');
+  f.verifier.check = async () => ({ check: { units: [{ ...analysis(false).units[0], log: 'fatal error C1001: internal compiler error' }] } });
+  await assert.rejects(m.changedFunctions(analysis(true), files, 'head'), (e) => e instanceof BuildRetryError && e.diagnostic.kind === 'compiler_crash');
+});
+
+test('maintenance: a unit main does not compile is not retried forever; its functions count as changed', async (t) => {
+  const f = fixture(t);
+  f.store.currentVersion = () => ({ id: 1 });
+  f.store.symbolMap = () => new Map();
+  const m = new Maintenance({ ...f, project: f.verifier.project, log: f.verifier.log });
+  f.verifier.check = async () => ({ check: analysis(false) });
+  const fixed = { units: [{ file: 'src/a.cpp', compiled: true, functions: [{ id: 'fn_00001', symbol: '?f@@YAHXZ', status: 'exact', score: 1, effectiveHash: 'h' }], bindings: {}, lintErrors: [], unannotated: [] }] };
+  assert.deepEqual(await m.changedFunctions(fixed, files, 'head'), [{ id: 'fn_00001', file: 'src/a.cpp', why: 'main does not compile this unit' }]);
 });
 
 test('maintenance: renaming a function, its own helpers and a declared-only callee is not a code change; calling another one is', async (t) => {

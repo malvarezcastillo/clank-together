@@ -10,7 +10,7 @@ import { now } from './db.js';
 import { hasRole } from './accounts.js';
 import { lintSubmission } from '../shared/lint.js';
 import { isUnit, addUnitsToCompileCommands, removeUnitsFromCompileCommands, movedUnits, withMovedUnits } from '../shared/project.js';
-import { bestResults, BuildRetryError, deferBuild, clearBuildRetry, boundAddresses, virtualizedSummary } from './verify.js';
+import { bestResults, BuildRetryError, compilerCrashed, deferBuild, clearBuildRetry, boundAddresses, virtualizedSummary } from './verify.js';
 import { resolvedEffectiveHash, resolvedEffectiveParts, hashEffectiveParts } from '../shared/compare.js';
 import { foldedErrors } from '../shared/folded.js';
 
@@ -260,7 +260,12 @@ export class Maintenance {
     const onMain = this.repo.showMany(head, [...new Set(check.units.map((u) => moves.get(u.file) ?? u.file))]);
     const touched = [...onMain].filter(([, text]) => text !== null).map(([f]) => f);
     const before = touched.length ? (await this.verifier.check({}, `maintenance-base-${head.slice(0, 10)}`, { onlyUnits: touched, lint: false })).check : { units: [] };
-    if (before.units.some((u) => !u.compiled || u.timedOut)) throw new BuildRetryError(before, 'maintenance-baseline');
+    // Retry only what a rerun can fix (a timeout, a compiler crash). A unit main itself does not
+    // compile fails the same way on every retry: the batch would wait forever, and it is typically
+    // the very fix for that unit. Its functions count as changed code (not compiled on main), so the
+    // batch goes back unless an admin forces it.
+    if (before.units.some((u) => u.timedOut || compilerCrashed(u))) throw new BuildRetryError(before, 'maintenance-baseline');
+    const brokenOnMain = new Set(before.units.filter((u) => !u.compiled).map((u) => u.file));
     const was = new Map([...bestResults(before)].map(([id, b]) => [id, b.f]));
     // A reference is compared by the address it reaches: a function the change renames is bound
     // under its new name here and its old one on main, which is the same code. Two kinds of names
@@ -357,7 +362,7 @@ export class Maintenance {
     for (const [id, { f, unit }] of bestResults(check)) {
       const old = withMovedObjects(was.get(id), moves);
       if (!old) {
-        out.push({ id, file: unit, why: 'not compiled on main' });
+        out.push({ id, file: unit, why: brokenOnMain.has(moves.get(unit) ?? unit) ? 'main does not compile this unit' : 'not compiled on main' });
         continue;
       }
       if (effective(old, addressBefore) !== effective(f, addressNow, old) && !respelled(old, f) &&
