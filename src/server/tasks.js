@@ -131,15 +131,18 @@ export class Tasks {
       ).map((r) => r.name);
 
     if (by === 'unit') {
-      const order = { score: 'minScore ASC, below DESC, bytes DESC', gain: 'gain DESC, minScore ASC', size: 'bytes DESC, minScore ASC' }[sort] ?? 'minScore ASC, below DESC, bytes DESC';
+      // fnBytes: the size of the file's improvable functions in the original, not of the file;
+      // fileBytes: the source file on main, which is what a check or a submission has to carry.
+      const order = { score: 'minScore ASC, below DESC, fnBytes DESC', gain: 'gain DESC, minScore ASC', size: 'fnBytes DESC, minScore ASC' }[sort] ?? 'minScore ASC, below DESC, fnBytes DESC';
       const rows = this.store.all(
         `SELECT s.unit AS unit, COUNT(*) AS below, MIN(fs.score) AS minScore, AVG(fs.score) AS avgScore,
-                SUM(COALESCE(a.size, 0)) AS bytes, CAST(ROUND(SUM(COALESCE(a.size, 0) * (1 - fs.score))) AS INTEGER) AS gain
+                SUM(COALESCE(a.size, 0)) AS fnBytes, CAST(ROUND(SUM(COALESCE(a.size, 0) * (1 - fs.score))) AS INTEGER) AS gain
            ${base} AND ${keep} GROUP BY s.unit ORDER BY ${order}, s.unit ASC LIMIT $limit OFFSET $offset`,
         paged,
       );
       const total = this.store.get(`SELECT COUNT(DISTINCT s.unit) AS n ${base} AND ${keep}`, p).n;
-      return { by, items: rows.map((r) => ({ ...r, minScore: round4(r.minScore), avgScore: round4(r.avgScore), claimedBy: claimants(r.unit) })), total, hidden };
+      const head = this.repo.head();
+      return { by, items: rows.map((r) => ({ ...r, fileBytes: r.unit ? this.repo.size(head, r.unit) : null, minScore: round4(r.minScore), avgScore: round4(r.avgScore), claimedBy: claimants(r.unit) })), total, hidden };
     }
 
     const order = { score: 'fs.score ASC, a.size DESC', gain: 'gain DESC, fs.score ASC', size: 'a.size DESC, fs.score ASC' }[sort] ?? 'fs.score ASC, a.size DESC';

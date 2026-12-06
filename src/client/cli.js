@@ -108,8 +108,9 @@ function printImprovable(r, json) {
   const who = (c) => (c?.length ? `  claimed: ${c.join(', ')}` : '');
   if (!r.items.length) console.log('nothing below this score');
   else if (r.by === 'unit') {
-    console.log('lowest  avg  below  bytes  file');
-    for (const u of r.items) console.log(`  ${pct(u.minScore)} ${pct(u.avgScore)}  ${String(u.below).padStart(5)}  ${String(u.bytes).padStart(5)}  ${u.unit}${who(u.claimedBy)}`);
+    console.log('lowest  avg  below  fn bytes  file bytes  file');
+    const kb = (n) => (n == null ? '?' : n >= 10_240 ? `${Math.round(n / 1024)}K` : String(n));
+    for (const u of r.items) console.log(`  ${pct(u.minScore)} ${pct(u.avgScore)}  ${String(u.below).padStart(5)}  ${kb(u.fnBytes).padStart(8)}  ${kb(u.fileBytes).padStart(10)}  ${u.unit}${who(u.claimedBy)}`);
   } else {
     console.log('score   size  symbol    name  (file)');
     for (const f of r.items) console.log(` ${pct(f.score)}  ${String(f.size ?? '?').padStart(5)}  ${f.symbol.padEnd(8)}  ${f.name ?? '?'}  (${f.unit})${f.relocOnly ? '  [code matches]' : ''}${who(f.claimedBy)}`);

@@ -2631,6 +2631,9 @@ test('improvable: merged functions that still differ, lowest score first; in-fli
     const units = await list('by=unit&maxScore=1');
     assert.deepEqual(units.items.map((u) => [u.unit, u.below]), [[unitA, 2], [unitB, 2]], 'files ordered by their lowest function; the VIRTUALIZED one is not counted');
     assert.equal(units.items[0].minScore, 0.1);
+    const sizeOf = (sym) => ctx.store.get('SELECT size FROM symbol_addresses WHERE symbol_id = ? AND version_id = ?', sym, ctx.store.currentVersion().id).size;
+    assert.equal(units.items[0].fnBytes, sizeOf(low) + sizeOf(lowSmall), 'fnBytes sums the listed functions, not the file');
+    assert.equal(units.items[0].fileBytes, Buffer.byteLength(ann([low, lowSmall, flying, skipped]) + virt), 'fileBytes is the source file on main');
 
     assert.equal((await call('GET', '/api/improvable?maxScore=2', null, token)).status, 400);
     assert.equal((await call('GET', '/api/improvable?sort=nope', null, token)).status, 400);

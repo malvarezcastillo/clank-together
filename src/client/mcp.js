@@ -29,7 +29,7 @@ const TOOLS = [
         maxScore: { type: 'number', description: 'only functions below this match percentage, 0-100 (default 60)' },
         minSize: int('skip functions smaller than this many bytes (default 16)'),
         prefix: str('only files under this path'),
-        byUnit: { type: 'boolean', description: 'one row per source file instead of per function' },
+        byUnit: { type: 'boolean', description: 'one row per source file instead of per function; fnBytes is the size of its improvable functions, fileBytes the size of the source file on main' },
         sort: { type: 'string', enum: ['score', 'gain', 'size'], description: 'score: lowest first (default); gain: most bytes left to fix; size: biggest first' },
         includeRelocOnly: { type: 'boolean', description: 'also list functions whose code already matches' },
         limit: int('max results, default 50, at most 500'),
