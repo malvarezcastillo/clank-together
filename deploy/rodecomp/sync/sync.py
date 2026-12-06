@@ -4,10 +4,13 @@ SYNC_REPOS lists the mirrored repositories, one per line: `<name> <github url> <
 Each repo uses the deploy key /secrets/<name>_sync (GitHub deploy keys are single-repo).
 
 Any signed push event for a repo triggers a full reconcile of its branches and tags:
-- a ref missing on one side is created there;
+- a branch deleted on one side is deleted on the other, when the other side still holds the commit both sides had
+  at the last sync (refs/sync/base/heads/*); if it moved since, the change wins and the branch is re-created;
+- a ref missing on one side and never synced is created there;
 - a branch behind on one side is fast-forwarded;
 - a diverged branch or a tag pointing at different commits is logged and left alone.
-Nothing is ever force-pushed or deleted.
+Nothing is ever force-pushed. Tags are never deleted, and no deletion runs when one side lists no branch at all
+(an empty or unreadable remote must not wipe the other).
 """
 import hashlib
 import hmac
@@ -88,25 +91,49 @@ class Repo:
         self.git("push", "--porcelain", remote, f"{sha}:{ref}")
         self.log(f"pushed {ref} {sha[:10]} -> {remote}")
 
+    def delete(self, remote, ref):
+        self.git("push", "--porcelain", remote, f":{ref}")
+        self.log(f"deleted {ref} -> {remote}")
+
     def reconcile(self):
         for remote in REMOTES:
             self.git("fetch", "--prune", "-q", remote)
 
-        gh, fj = self.refs("github", "heads"), self.refs("forgejo", "heads")
+        # What both sides held after the last reconcile: tells a deletion on one side from a branch new on the other.
+        gh, fj, base = self.refs("github", "heads"), self.refs("forgejo", "heads"), self.refs("base", "heads")
+        deletions = bool(gh) and bool(fj)
+        if not deletions and base:
+            self.log("a side lists no branch: deletions not propagated this run")
+        synced = {}
         for branch in sorted(gh.keys() | fj.keys()):
             a, b, ref = gh.get(branch), fj.get(branch), f"refs/heads/{branch}"
             if a == b:
+                synced[branch] = a
                 continue
-            if b is None:
-                self.push("forgejo", a, ref)
-            elif a is None:
-                self.push("github", b, ref)
+            if None in (a, b):
+                present, sha = ("github", a) if b is None else ("forgejo", b)
+                missing = "forgejo" if b is None else "github"
+                if deletions and base.get(branch) == sha:
+                    # Gone from one side and untouched on the other since the last sync: deleted on purpose.
+                    self.delete(present, ref)
+                else:
+                    self.push(missing, sha, ref)
+                    synced[branch] = sha
             elif self.is_ancestor(b, a):
                 self.push("forgejo", a, ref)
+                synced[branch] = a
             elif self.is_ancestor(a, b):
                 self.push("github", b, ref)
+                synced[branch] = b
             else:
                 self.log(f"DIVERGED {branch}: github={a[:10]} forgejo={b[:10]}, skipped")
+                if branch in base:
+                    synced[branch] = base[branch]
+        for branch, sha in synced.items():
+            if base.get(branch) != sha:
+                self.git("update-ref", f"refs/sync/base/heads/{branch}", sha)
+        for branch in base.keys() - synced.keys():
+            self.git("update-ref", "-d", f"refs/sync/base/heads/{branch}")
 
         gh, fj = self.refs("github", "tags"), self.refs("forgejo", "tags")
         for tag in sorted(gh.keys() | fj.keys()):
