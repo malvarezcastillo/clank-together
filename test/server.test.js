@@ -413,6 +413,8 @@ test('an admin accepts a batch sent back only for lower scores; it merges past t
   const ev = (allowRegressions, targetId = 'fn_00003') => ctx.verifier.evaluate({ check: lower, rec, targetId, files: { 'src/a.cpp': '' }, changedHeaders: [], allowRegressions });
   assert.equal(ev(false).state, 'needs_cleanup', 'a lower score of a confirmed neighbour is a regression');
   assert.equal(ev(false, 'fn_00002').state, 'peer_review', 'the revised function itself goes to its reviewers');
+  const both = ctx.verifier.evaluate({ check: lower, rec, targetId: 'fn_00003', files: { 'src/a.cpp': '' }, changedHeaders: [], revised: ['fn_00002', 'fn_00003'] });
+  assert.equal(both.state, 'peer_review', 'a confirmed function revised in the same batch goes to its reviewers too');
   assert.equal(ev(true).state, 'peer_review', 'accepted: judged like any other mismatch');
   ctx.store.run(`DELETE FROM func_status`);
 

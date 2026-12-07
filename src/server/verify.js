@@ -1138,7 +1138,7 @@ export class Verifier {
     let withdrawn = 0;
     let addressOf;
     for (const a of attempts) {
-      const ev = this.evaluate({ check, rec, targetId: a.symbol_id, files: merged.files, changedHeaders, outside });
+      const ev = this.evaluate({ check, rec, targetId: a.symbol_id, files: merged.files, changedHeaders, outside, revised: targets });
       // Held but not written: no annotation for it anywhere in the submission. Not a failure; it
       // goes back to the author's claim. Also when main has code for it (verification compiles the
       // unit a function lives in): that code is not this submission's, and reviewers shown the
@@ -1239,7 +1239,7 @@ export class Verifier {
   }
 
   /** Routes a check result: rejected, needs_cleanup or in_review. */
-  evaluate({ check, rec, targetId, files, changedHeaders, outside = [], allowRegressions = false }) {
+  evaluate({ check, rec, targetId, files, changedHeaders, outside = [], allowRegressions = false, revised = [targetId] }) {
     const fileSet = new Set(Object.keys(files));
     const policy = this.project.matchPolicy;
     const feedback = { summary: '', warnings: [] };
@@ -1266,7 +1266,7 @@ export class Verifier {
     // with other template arguments: judge it by its best copy, as main records it (bestResults).
     const best = bestResults(check).get(targetId);
     const target = best ? { ...best.f, file: best.unit } : undefined;
-    const regressions = failed.length || allowRegressions ? [] : this.regressions(check, files, new Map(), new Set([targetId]));
+    const regressions = failed.length || allowRegressions ? [] : this.regressions(check, files, new Map(), new Set([targetId, ...revised]));
 
     feedback.target = target ?? null;
     feedback.annotationErrors = annErrors;
