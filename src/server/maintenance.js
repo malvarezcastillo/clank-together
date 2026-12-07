@@ -241,6 +241,7 @@ export class Maintenance {
     if (forced) this.store.event('maintenance_forced', batch.user_id, { batch: batch.id, commit, regressions: regressions.map((r) => r.id), changed: changed.map((c) => c.id ?? c) });
     this.merger.afterCommit(commit);
     this.log.info(`merged maintenance batch ${batch.id} as ${commit.slice(0, 10)}${forced ? ' (forced)' : ''}`);
+    await this.merger.remeasureUnresolved(check, `maintenance-${batch.id}`);
     return { state: 'merged', commit, result: { units: check.units.length, changedHeaders, ...(forced && { forced: true, regressions, changedFunctions: changed.slice(0, 200) }) } };
   }
 

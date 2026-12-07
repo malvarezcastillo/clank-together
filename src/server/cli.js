@@ -439,6 +439,7 @@ async function main() {
       }
       ctx.merger.applyCheckToDatabase(check, rec, cacheSnapshot.head, null, { comparisonVersion: cacheSnapshot.version });
     });
+    await ctx.merger.remeasureUnresolved(check, 'rebuild');
     ctx.tasks.generate();
     const counts = {};
     for (const u of check.units) for (const f of u.functions) counts[f.status] = (counts[f.status] ?? 0) + 1;

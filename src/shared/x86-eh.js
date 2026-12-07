@@ -192,6 +192,13 @@ export function compareX86Handler({ obj, functions, pe, known, sameCopy }, owner
           if (s.name === '__Init_thread_abort' && proveInitThreadAbort(pe, target, known)) return checked;
         }
       }
+      // `jmp [__imp_X]` in an unwind funclet (compare already required the base relocation): the
+      // slot is X when the original's import table names it so (C names carry one more underscore).
+      if (s.section === 0 && expected == null && r.kind === 'abs' && !addend && s.name.startsWith('__imp_')) {
+        const imported = pe.imports().get(target)?.split('!')[1];
+        const name = s.name.slice(6);
+        if (imported && (imported === name || (name.startsWith('_') && imported === name.slice(1)))) return checked;
+      }
       if (expected != null) return different(`different EH target for ${s.name}`);
       return unknown(`unverified EH target ${s.name} at 0x${target.toString(16)} in ${fn.name}`);
     });

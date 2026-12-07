@@ -556,6 +556,16 @@ export class Merger {
     });
     this.afterCommit(commit);
     this.log.info(`merged batch ${batch.id} (${attempts.length} functions) as ${commit.slice(0, 10)}`);
+    await this.remeasureUnresolved(check, `merge-${batch.id}`);
+  }
+
+  /** The commit stands either way: a failed remeasure only leaves the records as they were. */
+  async remeasureUnresolved(check, jobName) {
+    try {
+      await this.verifier.remeasureUnresolved(check, jobName);
+    } catch (e) {
+      this.log.warn(`${jobName}: remeasuring match_unresolved functions failed: ${e.message}`);
+    }
   }
 
   /** What follows every commit to main: new tasks, the push to the mirror, listeners. */
@@ -708,7 +718,10 @@ export class Merger {
       if (current !== unit && (!current || f.file === unit || (f.file && !isUnit(f.file) && this.headerUnitIsStale(current, f.file, commit)))) {
         this.store.run('UPDATE symbols SET unit = ? WHERE id = ?', unit, f.id);
       }
-      if (f.status === STATUS.EXACT || f.status === STATUS.UNRESOLVED) finishMatched(this.store, f.id, `${f.id} matches on main as of ${commit.slice(0, 10)}; this attempt is no longer needed`);
+      if (f.status === STATUS.EXACT || f.status === STATUS.UNRESOLVED) {
+        this.learnFunctionSize(f, v.id, pe);
+        finishMatched(this.store, f.id, `${f.id} matches on main as of ${commit.slice(0, 10)}; this attempt is no longer needed`);
+      }
     }
     this.clearRemovedStatuses(check, commit, userId);
     for (const l of rec.learned) this.store.run('UPDATE symbols SET decorated = ? WHERE id = ? AND decorated IS NULL', l.decorated, l.id);
@@ -729,6 +742,21 @@ export class Merger {
       const { symbol } = this.store.ensureSymbol({ kind, versionId: v.id, addr: u.addr, userId });
       this.store.run('UPDATE symbols SET decorated = ? WHERE id = ? AND decorated IS NULL', u.decorated, symbol.id);
     }
+  }
+
+  /**
+   * A function created by hand (td symbol new) has no size, so its EH handler cannot be proven to
+   * belong to it. Code that matches every byte from its address, and ends where the original pads
+   * with int3 or another symbol begins, gives the extent.
+   */
+  learnFunctionSize(f, versionId, pe) {
+    const len = f.size?.ours;
+    if (f.addr == null || !len || f.size.original != null) return;
+    const end = f.addr + len;
+    const padded = pe.isCode(end) && pe.sectionForVa(end) === pe.sectionForVa(f.addr) && pe.read(end, 1)[0] === 0xcc;
+    if (!padded && !this.store.get('SELECT 1 FROM symbol_addresses WHERE version_id = ? AND addr = ?', versionId, end)) return;
+    this.store.run('UPDATE symbol_addresses SET size = ? WHERE symbol_id = ? AND version_id = ? AND size IS NULL', len, f.id, versionId);
+    this.store.event('size_learned', null, { id: f.id, version: versionId, size: len });
   }
 
   /**

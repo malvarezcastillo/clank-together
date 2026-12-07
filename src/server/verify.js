@@ -822,13 +822,29 @@ export class Verifier {
     if (check.units.some((u) => !u.compiled || u.timedOut)) return 0;
     const found = this.regressions(check, files);
     if (!found.length) return 0;
+    return this.remeasure(found.map((r) => r.file), `baseline-${jobName}`);
+  }
+
+  /**
+   * A merge that references data or vtables nobody had named yet creates their symbols only after
+   * it compared the code: functions referencing them stay recorded as match_unresolved although
+   * main, compiled again, resolves every reference (and can then prove EH handlers whose metadata
+   * reaches those symbols). Measures the units that recorded such functions once more.
+   */
+  async remeasureUnresolved(check, jobName) {
+    const units = [...new Set(check.units.flatMap((u) => (u.compiled && u.functions.some((f) => f.status === STATUS.UNRESOLVED) ? [u.file] : [])))];
+    return units.length ? this.remeasure(units, `remeasure-${jobName}`) : 0;
+  }
+
+  /** Compiles `units` as main has them (once per main commit) and records what they build. */
+  async remeasure(files, jobName) {
     const head = this.repo.head();
     const version = this.store.currentVersion().id;
     const baseline = `${version}:${head}`;
     this.baselineAt ??= new Map();
-    const units = [...new Set(found.map((r) => r.file))].filter((u) => isUnit(u) && this.baselineAt.get(u) !== baseline);
+    const units = [...new Set(files)].filter((u) => isUnit(u) && this.baselineAt.get(u) !== baseline);
     if (!units.length) return 0;
-    const { check: main, rec, cacheSnapshot } = await this.check({}, `baseline-${jobName}`, { onlyUnits: units, lint: false });
+    const { check: main, rec, cacheSnapshot } = await this.check({}, jobName, { onlyUnits: units, lint: false });
     if (main.units.some((u) => !u.compiled || u.timedOut)) throw new BuildRetryError(main, 'baseline');
     if (this.repo.head() !== head || this.store.currentVersion().id !== version || this.inputsChanged(main, cacheSnapshot, {})) return 0;
     const compiled = new Set(main.units.filter((u) => u.compiled).map((u) => u.file));
