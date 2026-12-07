@@ -181,6 +181,11 @@ export function compareObject({ obj, listing, file, annotations, symbols, nameIn
   // never by the name alone, which would tie every unit's table to one address.
   const unitObj = file.replace(/\.[^./\\]+$/, '') + '.obj';
   const local = new Map(obj.dataSymbols().filter(s => s.storageClass === 3 && !obj.literal(s)).map(s => [s.name, s]));
+  // The initializer or atexit destructor of a static inside a namespace-scope lambda
+  // (??__Fname@?1???R<lambda_1>@@QBE@XZ@YAXXZ) names no enclosing function, and MSVC numbers such
+  // lambdas per unit: every unit emits its own, externally visible, under the same name. Its
+  // object is the only identity it has.
+  for (const f of objFns.values()) if (/^\?\?__[EF]\w+@\?\d\?\?\?R<lambda_\d+>@@QBE@XZ@YAXXZ$/.test(f.name)) local.set(f.name, f);
   const qualify = (name) => (local.has(name) ? `${unitObj}|${name}` : name);
   const bindings = new Map([...found.bindings].map(([sym, id]) => [qualify(sym), id]));
   const localConstructor = localConstructorLookup(obj, objFns, pe, symbols, nameIndex, bindings);
