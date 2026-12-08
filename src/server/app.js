@@ -14,7 +14,7 @@ import { Merger } from './merge.js';
 import { Maintenance } from './maintenance.js';
 import { PeerReviews } from './peer.js';
 import { Originals } from './original.js';
-import { downloadsDir, installPs1, installSh, publishedBuilds } from './install.js';
+import { downloadsDir, installPs1, installSh, publishBundledClients, publishedBuilds } from './install.js';
 import { ServerGhidra } from './ghidra.js';
 import { functionRegions } from './split.js';
 import { CheckQueue, WorkerUnavailable } from './checks.js';
@@ -1744,6 +1744,13 @@ export async function startServer(dataDir, { role = 'all' } = {}) {
   }
   let server = null;
   if (role !== 'worker') {
+    // td built from this release (deploy/rodecomp/Dockerfile): publish it, so td scores with the same code as this server.
+    try {
+      const published = publishBundledClients(ctx.config, path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..', '..', 'dist'));
+      if (published) console.log(`published the bundled td: ${Object.entries(published).map(([n, h]) => `${n} ${h.slice(0, 12)}`).join(', ')}`);
+    } catch (e) {
+      console.error(`publishing the bundled td: ${e.message}`);
+    }
     const sweeper = setInterval(() => { try { ctx.tasks.sweepExpired(); ctx.regions.sweepExpired(); } catch (e) { console.error(`lease sweep: ${e.message}`); } }, 60_000);
     const booker = setInterval(() => { try { ctx.credits.sync(); } catch (e) { console.error(`credits: ${e.message}`); } }, 30_000);
     stops.push(() => clearInterval(booker));

@@ -32,8 +32,14 @@ OLD=$(readlink -f "$LINK" 2>/dev/null || true)
 
 echo "== preparing $REL"
 mkdir -p "$REL"
-cp -a "$SRC/src" "$SRC/template" "$SRC/ghidra_scripts" "$SRC/toolchain" "$SRC/deploy" "$SRC/package.json" "$SRC/package-lock.json" "$REL/"
+cp -a "$SRC/src" "$SRC/template" "$SRC/ghidra_scripts" "$SRC/toolchain" "$SRC/deploy" "$SRC/tools" "$SRC/package.json" "$SRC/package-lock.json" "$REL/"
 (cd "$REL" && PATH="$(dirname "$NODE"):$PATH" "$(dirname "$NODE")/npm" ci --omit=dev --ignore-scripts)
+# td built from this release; the web process publishes it on start (publishBundledClients).
+if ! (cd "$REL" && PATH="$(dirname "$NODE"):$PATH" "$NODE" tools/build-td/build.mjs >/dev/null); then
+  rm -rf "$REL"
+  echo "building td failed; the running release is unchanged" >&2
+  exit 1
+fi
 chown -R root:root "$REL"
 chmod -R go-w,a+rX "$REL"
 for f in $(find "$REL/src" -name '*.js'); do
@@ -47,7 +53,7 @@ done
 
 differs() { [ -z "$OLD" ] || ! diff -rq "$OLD/$1" "$REL/$1" >/dev/null 2>&1; }
 code=0
-for d in src/shared src/server; do
+for d in src/shared src/server src/client; do
   if [ -n "$OLD" ] && diff -rq -x web "$OLD/$d" "$REL/$d" >/dev/null 2>&1; then :; else code=1; fi
 done
 # Units of another instance: the same files with its paths and names.

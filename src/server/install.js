@@ -9,6 +9,7 @@
 
 import fs from 'node:fs';
 import path from 'node:path';
+import zlib from 'node:zlib';
 
 export function downloadsDir(config) {
   return path.join(config.dataDir, 'downloads');
@@ -28,6 +29,40 @@ function checksums(config) {
     if (m) out[m[2]] = m[1];
   }
   return out;
+}
+
+const CLIENT_BUILDS = ['td-windows-x64.exe', 'td-linux-x64', 'td-linux-arm64'];
+
+/**
+ * Publishes the td binaries built into this server's image (tools/build-td output in `distDir`) to
+ * <dataDir>/downloads when they differ from what is published, so td always matches the server
+ * that scores its checks. The previous build is kept as *.prev; each binary gets a gzip copy for
+ * serveDownload; SHA256SUMS is written last, so a client never sees a manifest for missing files.
+ * Returns the new hashes, or null when nothing changed or no bundled build exists.
+ */
+export function publishBundledClients(config, distDir) {
+  const sums = path.join(distDir, 'SHA256SUMS');
+  if (!fs.existsSync(sums)) return null;
+  const bundled = fs.readFileSync(sums, 'utf8');
+  const dir = downloadsDir(config);
+  const current = path.join(dir, 'SHA256SUMS');
+  if (fs.existsSync(current) && fs.readFileSync(current, 'utf8') === bundled) return null;
+  fs.mkdirSync(dir, { recursive: true });
+  for (const name of [...CLIENT_BUILDS, 'SHA256SUMS']) {
+    for (const f of [name, `${name}.gz`]) if (fs.existsSync(path.join(dir, f))) fs.copyFileSync(path.join(dir, f), path.join(dir, `${f}.prev`));
+  }
+  for (const name of CLIENT_BUILDS) {
+    const data = fs.readFileSync(path.join(distDir, name));
+    fs.writeFileSync(path.join(dir, `${name}.tmp`), data, { mode: 0o755 });
+    fs.writeFileSync(path.join(dir, `${name}.gz.tmp`), zlib.gzipSync(data, { level: 9 }));
+  }
+  for (const name of CLIENT_BUILDS) {
+    fs.renameSync(path.join(dir, `${name}.tmp`), path.join(dir, name));
+    fs.renameSync(path.join(dir, `${name}.gz.tmp`), path.join(dir, `${name}.gz`));
+  }
+  fs.writeFileSync(`${current}.tmp`, bundled);
+  fs.renameSync(`${current}.tmp`, current);
+  return checksums(config);
 }
 
 // What to tell the AI to get going; the website shows the same message.
