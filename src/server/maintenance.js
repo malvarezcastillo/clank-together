@@ -142,6 +142,7 @@ export class Maintenance {
       allowedPaths: [`${sourceDir}/**`, ...this.project.headerGlobs],
       limits: this.project.lintLimits,
       allowedPragmas: this.project.allowedPragmas,
+      allowedAsm: this.project.allowedAsm,
       baseSize: (f) => this.repo.size('HEAD', f),
       trackedPaths: this.repo.trackedPaths('HEAD'),
       allowDeletions: true,

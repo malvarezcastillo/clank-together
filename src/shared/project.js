@@ -14,6 +14,8 @@ export const DEFAULT_PROJECT = {
   cflags: ['/nologo', '/c', '/O2', '/Gy', '/GS-', '/EHsc', '/MT'],
   fileOverrides: [],
   allowedPragmas: undefined,
+  // allowedAsm: exact __asm block bodies a maintainer approved (arrays of instruction lines); see lint.js.
+  allowedAsm: [],
   lintLimits: {},
   globalRules: false, // opt-in source storage/provenance checks; no symbol-database definition exemption
   // encodedLiterals: literals the original stores encoded, MACRO("text", key); see freetext.js.

@@ -38,7 +38,7 @@ export async function checkUnits({ repoDir, jobDir, project, units, overrides = 
   prepareJobDir({ repoDir, jobDir, project, overrides, incremental });
   const compiled = await compileUnits({ jobDir, units, project, runners, timeoutMs, scaleTimeout, cache: compileCache, preprocess: (f) => !lintUnits || lintUnits.has(f) });
 
-  const roots = { sourceDirs: project.sourceDirs, includeDirs: project.includeDirs };
+  const roots = { sourceDirs: project.sourceDirs, includeDirs: project.includeDirs, allowedAsm: project.allowedAsm };
   const evidence = new Map(cachedUnits.map((u) => [u.file, u.globalBindings ?? []]));
   const bound = bindGlobals
     ? await bindGlobals({ compiled, annotations: scan.annotations })
@@ -148,7 +148,7 @@ export function analyzeCompiled({ compiled, annotations, roots, symbols, nameInd
     const read = new Reads(symbols);
     const sizes = new Map();
     const sizeAt = addr => { const size = functionSize(symbols, addr); sizes.set(addr, size); return size; };
-    if (c.pre) unit.lintErrors = lintPreprocessed(fs.readFileSync(c.pre, 'latin1'), isProjectFile);
+    if (c.pre) unit.lintErrors = lintPreprocessed(fs.readFileSync(c.pre, 'latin1'), isProjectFile, roots.allowedAsm);
     if (c.ok) {
       try {
         const obj = new CoffObject(fs.readFileSync(c.obj));

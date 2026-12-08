@@ -1091,6 +1091,7 @@ export class Verifier {
       allowedPaths: this.tasks.allowedPathsForTasks(attempts.map((a) => a.task_id)),
       limits: this.project.lintLimits,
       allowedPragmas: this.project.allowedPragmas,
+      allowedAsm: this.project.allowedAsm,
       baseSize: (f) => this.repo.size('HEAD', f),
       trackedPaths: this.repo.trackedPaths('HEAD'),
       unitPrelude: this.project.unitPrelude,

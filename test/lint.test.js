@@ -191,3 +191,18 @@ test('a large table main already holds does not block editing other code in the 
   assert.ok(big(lintSubmission({ 'src/a.cpp': base + table.replace('t[300]', 'u[300]').replace('0, 1,', '9, 1,') }, opts)), 'a new table is checked');
   assert.ok(big(lintSubmission({ 'src/b.cpp': base }, { ...opts, baseText: () => null })), 'a new file is checked');
 });
+
+test('allowedAsm exempts exactly the approved __asm blocks, in source and preprocessed output', () => {
+  const allowedAsm = [['fld value', 'fsqrt', 'fstp value']];
+  const ok = 'float f(float value) {\n  __asm {\n    fld   value\n    fsqrt\n    fstp value\n  }\n  return value;\n}\n';
+  const asmErrors = (src, opts) => lintSubmission({ 'src/player.cpp': src }, { ...allowed, ...opts }).filter((e) => /inline assembly/.test(e.message));
+  assert.deepEqual(asmErrors(ok, { allowedAsm }), []);
+  assert.equal(asmErrors(ok, {}).length, 1, 'no allow-list: still banned');
+  assert.equal(asmErrors(ok.replace('fsqrt', 'fsqrt\n    int 3'), { allowedAsm }).length, 1, 'an extra instruction');
+  assert.equal(asmErrors(ok.replace('fsqrt', 'fsqrt ; x'), { allowedAsm }).length, 1, 'an asm comment');
+  assert.equal(asmErrors('void f(float value) { __asm fld value }', { allowedAsm }).length, 1, 'single-line form');
+  assert.equal(asmErrors(ok + 'void g() { __asm { int 3 } }\n', { allowedAsm }).length, 1, 'another block in the same file');
+  const pre = `#line 1 "c:/r/src/a.cpp"\n${ok}`;
+  assert.deepEqual(lintPreprocessed(pre, () => true, allowedAsm), []);
+  assert.equal(lintPreprocessed(pre, () => true).length, 1);
+});

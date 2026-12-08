@@ -21,6 +21,19 @@ const BANNED = [
   { re: /^\s*#\s*pragma\s+(comment|section|code_seg|data_seg|const_seg|bss_seg|alloc_text|include_alias)\b/m, message: 'this #pragma is not allowed' },
 ];
 
+// allowedAsm (data/decomp.json): exact `__asm { ... }` bodies a maintainer approved, each an array of
+// instruction lines (["fld value", "fsqrt", "fstp value"]). Only a braced block whose lines are exactly
+// one entry is exempt (; starts a comment in MSVC asm, so it never matches); the block is blanked out,
+// keeping line numbers, before the banned list runs.
+const ASM_BLOCK_RE = /\b_{1,2}asm\s*\{([^{}]*)\}/g;
+const normalizeAsm = (lines) => lines.map((s) => s.trim().replace(/\s+/g, ' ')).filter(Boolean).join('\n');
+
+function blankAllowedAsm(code, allowedAsm) {
+  if (!allowedAsm?.length) return code;
+  const allowed = new Set(allowedAsm.map(normalizeAsm));
+  return code.replace(ASM_BLOCK_RE, (block, body) => (allowed.has(normalizeAsm(body.split('\n'))) ? block.replace(/[^\n]/g, ' ') : block));
+}
+
 // __declspec takes several modifiers at once (__declspec(noinline naked)) and _declspec is the same
 // keyword, so the whole list is read. code_seg is #pragma code_seg for one function.
 const DECLSPEC_RE = /\b_{1,2}declspec\s*\(/g;
@@ -149,9 +162,9 @@ function lineOf(text, index) {
 /** Checks one file's contents. Also used on preprocessed output. */
 // knownInitializers: number lists already on main (initializerKey); a table the file already had is
 // not new data, so only tables a submission adds or changes count against the limit.
-export function lintSource(file, text, { allowedPragmas = DEFAULT_PRAGMAS, maxInitializerNumbers = DEFAULT_LIMITS.maxInitializerNumbers, knownInitializers = null } = {}) {
+export function lintSource(file, text, { allowedPragmas = DEFAULT_PRAGMAS, maxInitializerNumbers = DEFAULT_LIMITS.maxInitializerNumbers, knownInitializers = null, allowedAsm = null } = {}) {
   const errors = [];
-  const code = stripCommentsAndStrings(text);
+  const code = blankAllowedAsm(stripCommentsAndStrings(text), allowedAsm);
 
   for (const b of BANNED) {
     const re = new RegExp(b.re.source, b.re.flags.includes('m') ? 'gm' : 'g');
@@ -280,7 +293,7 @@ export function externTemplateErrors(file, text, preludeDir, baseText) {
  *   unitPrelude / baseText: with a linkage prelude folder, extern template lines a submission adds
  *   to game source are refused (externTemplateErrors); baseText gives a file's text on main.
  */
-export function lintSubmission(files, { allowedPaths, limits = {}, allowedPragmas, baseSize = () => null, trackedPaths = [], allowDeletions = false, unitPrelude = null, baseText = null } = {}) {
+export function lintSubmission(files, { allowedPaths, limits = {}, allowedPragmas, allowedAsm = null, baseSize = () => null, trackedPaths = [], allowDeletions = false, unitPrelude = null, baseText = null } = {}) {
   const L = { ...DEFAULT_LIMITS, ...limits };
   const errors = [];
   const entries = Object.entries(files ?? {});
@@ -319,7 +332,7 @@ export function lintSubmission(files, { allowedPaths, limits = {}, allowedPragma
     total += Math.max(0, bytes - base);
     if (content.includes('\0')) errors.push({ file: n, message: 'file contains NUL bytes' });
     const known = baseText ? initializerKeys(baseText(n) ?? (moved.has(n) ? baseText(moved.get(n)) : null)) : null;
-    errors.push(...lintSource(n, content, { allowedPragmas, maxInitializerNumbers: L.maxInitializerNumbers, knownInitializers: known }));
+    errors.push(...lintSource(n, content, { allowedPragmas, allowedAsm, maxInitializerNumbers: L.maxInitializerNumbers, knownInitializers: known }));
     errors.push(...externTemplateErrors(n, content, unitPrelude, baseText));
   }
   if (total > L.maxTotalBytes) errors.push({ file: null, message: `submission too large (${total} bytes beyond what main holds)` });
@@ -335,14 +348,14 @@ export function lintSubmission(files, { allowedPaths, limits = {}, allowedPragma
  * caught by the source lint of the file itself.
  */
 const MALLOCA_SUPPRESSION_RE = /__pragma\(warning\(suppress: 6255 6386\)\)/g;
-export function lintPreprocessed(text, isProjectFile) {
+export function lintPreprocessed(text, isProjectFile, allowedAsm = null) {
   const errors = [];
   let current = null;
   let chunk = [];
   const flush = () => {
     if (current && isProjectFile(current) && chunk.length) {
       const code = chunk.join('\n').replace(MALLOCA_SUPPRESSION_RE, '');
-      for (const e of lintSource(current, code, { allowedPragmas: DEFAULT_PRAGMAS.concat(['comment']), maxInitializerNumbers: Infinity })) {
+      for (const e of lintSource(current, code, { allowedPragmas: DEFAULT_PRAGMAS.concat(['comment']), allowedAsm, maxInitializerNumbers: Infinity })) {
         if (e.message.startsWith('#include') || e.message.includes('#line')) continue;
         errors.push({ ...e, line: null, message: `after preprocessing: ${e.message}` });
       }
