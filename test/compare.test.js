@@ -486,10 +486,10 @@ test('size mismatches fall back to a similarity score', () => {
 
 // The fixture's function with one instruction more in front of its call: `push ebp; mov ebp, esp;
 // nop; call Callee; mov eax, [g_val]; pop ebp; ret`, 16 bytes against the original's 15.
-function shiftedCase({ callee = 'fn_00002', label = null } = {}) {
-  const code = Buffer.from([0x55, 0x8b, 0xec, 0x90, 0xe8, 0, 0, 0, 0, 0xa1, 0, 0, 0, 0, 0x5d, 0xc3]);
+function shiftedCase({ callee = 'fn_00002', label = null, code = Buffer.from([0x55, 0x8b, 0xec, 0x90, 0xe8, 0, 0, 0, 0, 0xa1, 0, 0, 0, 0, 0x5d, 0xc3]) } = {}) {
+  const call = code.indexOf(0xe8) + 1;
   const obj = new CoffObject(buildCoff({
-    sections: [{ name: '.text$mn', data: code, relocs: [{ offset: 5, symbolIndex: 1, type: 0x14 }, { offset: 10, symbolIndex: 2, type: 0x06 }] }],
+    sections: [{ name: '.text$mn', data: code, relocs: [{ offset: call, symbolIndex: 1, type: 0x14 }, { offset: code.indexOf(0xa1) + 1, symbolIndex: 2, type: 0x06 }] }],
     symbols: [{ name: '?Update@Player@@QAEXXZ', section: 1, type: 0x20 }, { name: '?Callee@@YAXXZ', section: 0, type: 0x20 },
       label ? { name: '$LN7@Update', section: 1, value: label, storageClass: 6 } : { name: '?g_val@@3HA', section: 0 }],
   }));
@@ -517,6 +517,15 @@ test('a function of another size has its references checked where the original h
   // A switch table's entry: our `pop ebp` at +14 is the original's at +13.
   assert.deepEqual(shiftedCase({ label: 14 }).relocations, []);
   assert.match(shiftedCase({ label: 15 }).relocations[0].reason, /refers to \+0xf of the function \(0x0040100e\) but original references 0x0040100d/);
+});
+
+test('a reference whose only common code with the original is its opcode is not compared', () => {
+  // `nop` on both sides of the call: it lines up with the original's call by its `e8` alone, as
+  // any call would. What the original calls there says nothing about this one.
+  const lone = shiftedCase({ callee: 'fn_00003', code: Buffer.from([0x55, 0x8b, 0xec, 0x90, 0xe8, 0, 0, 0, 0, 0x90, 0xa1, 0, 0, 0, 0, 0x5d, 0xc3]) });
+  assert.equal(lone.status, STATUS.MISMATCH);
+  assert.deepEqual(lone.relocations, [], 'not reported as a wrong reference');
+  assert.equal(lone.score, Math.round((2 * 11 / 32) * 10000) / 10000, 'its bytes count as different');
 });
 
 test('alignBytes maps each byte to the original byte it stands for', () => {

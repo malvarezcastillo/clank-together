@@ -37,6 +37,9 @@ const MAX_LCS = 2048;
 // Edits (bytes only one side has) up to which a function of another size is lined up with the
 // original; the search keeps up to MAX_EDITS² positions.
 const MAX_EDITS = 3072;
+// Bytes outside relocated fields a lined-up run of code must share with the original before its
+// references are compared: a lone `call` opcode lines up with any other call.
+const MIN_ANCHOR = 12;
 const MAX_DIFF_REGIONS = 24;
 
 /**
@@ -429,8 +432,10 @@ export function compareFunction({ fn, addr, origSize, pe, resolve, symbols, proc
   // read where the original has the same code, not at our offset (which is the middle of some
   // other instruction once a single byte was added or dropped before it).
   const lineup = sameLength ? null : alignBytes(ours, masked, orig.subarray(0, origSize));
+  const anchored = lineup ? anchoredRuns(lineup, masked, origSize) : null;
   // The original's offset of a field of ours: all of it, and the byte before it (its opcode or
-  // ModRM), must be the same run of code; -1 when the original has no such place.
+  // ModRM), must be the same run of code, one long enough to be that code and not a look-alike;
+  // -1 when the original has no such place.
   const inImage = (va) => {
     try {
       return !!pe.sectionForVa(va);
@@ -441,7 +446,7 @@ export function compareFunction({ fn, addr, origSize, pe, resolve, symbols, proc
   const originalOffset = (offset, width) => {
     if (sameLength) return offset;
     const to = lineup ? lineup[offset] : -1;
-    if (to < 0) return -1;
+    if (to < 0 || !anchored[offset]) return -1;
     for (let k = 1; k < width; k++) if (lineup[offset + k] !== to + k) return -1;
     if (offset > 0 && !masked[offset - 1] && lineup[offset - 1] !== to - 1) return -1;
     return to;
@@ -512,7 +517,7 @@ export function compareFunction({ fn, addr, origSize, pe, resolve, symbols, proc
       const at = label.value - fn.offset;
       // The same place in the original's function: where that code is there. A label in code the
       // original does not have is, like such a reference, left to the score.
-      const there = sameLength ? at : lineup ? lineup[at] : -1;
+      const there = sameLength ? at : lineup && anchored[at] ? lineup[at] : -1;
       const same = actual === wrap(addr + there);
       if (lined && there < 0) unlined.push(r);
       else if (lined) relocResults.push({ offset: r.offset, symbol: symName, id: null, ok: same, unresolved: false, actual, reason: same ? null : `refers to +0x${at.toString(16)} of the function (0x${hex(wrap(addr + there))}) but original references 0x${hex(actual)}` });
@@ -866,6 +871,29 @@ export function alignBytes(a, wild, b) {
   }
   while (x > 0 && y > 0) map[--x] = --y;
   return map;
+}
+
+/**
+ * Which of our bytes are in a run that is the original's code beyond doubt: consecutive bytes
+ * lined up with consecutive bytes of the original that share MIN_ANCHOR bytes outside relocated
+ * fields, or that reach the start or the end of both functions.
+ */
+function anchoredRuns(lineup, wild, origSize) {
+  const n = lineup.length;
+  const out = new Uint8Array(n);
+  for (let start = 0; start < n; ) {
+    if (lineup[start] < 0) {
+      start++;
+      continue;
+    }
+    let end = start + 1;
+    let fixed = wild[start] ? 0 : 1;
+    for (; end < n && lineup[end] === lineup[end - 1] + 1; end++) if (!wild[end]) fixed++;
+    const edge = (start === 0 && lineup[0] === 0) || (end === n && lineup[n - 1] === origSize - 1);
+    if (edge || fixed >= MIN_ANCHOR) out.fill(1, start, end);
+    start = end;
+  }
+  return out;
 }
 
 /** Similarity ratio based on the longest common subsequence, like difflib. */
