@@ -5,7 +5,7 @@ import { PEImage } from '../src/shared/pe.js';
 import { CoffObject } from '../src/shared/coff.js';
 import { parseListing } from '../src/shared/listing.js';
 import { parseAnnotations } from '../src/shared/annotations.js';
-import { compareObject, compareFunction, compareLiteral, bindAnnotations, STATUS, lcsRatio, sameOriginal, isDeletingDestructor, resolvedEffectiveHash, sameTarget, withInlineCatches } from '../src/shared/compare.js';
+import { compareObject, compareFunction, compareLiteral, bindAnnotations, STATUS, lcsRatio, alignBytes, sameOriginal, isDeletingDestructor, resolvedEffectiveHash, sameTarget, withInlineCatches } from '../src/shared/compare.js';
 import { reconcile } from '../src/shared/reconcile.js';
 
 const FILE = 'src/player.cpp';
@@ -482,6 +482,49 @@ test('size mismatches fall back to a similarity score', () => {
   assert.equal(fn.status, STATUS.MISMATCH);
   assert.equal(fn.differingBytes, null);
   assert.ok(fn.score > 0.5 && fn.score < 1);
+});
+
+// The fixture's function with one instruction more in front of its call: `push ebp; mov ebp, esp;
+// nop; call Callee; mov eax, [g_val]; pop ebp; ret`, 16 bytes against the original's 15.
+function shiftedCase({ callee = 'fn_00002', label = null } = {}) {
+  const code = Buffer.from([0x55, 0x8b, 0xec, 0x90, 0xe8, 0, 0, 0, 0, 0xa1, 0, 0, 0, 0, 0x5d, 0xc3]);
+  const obj = new CoffObject(buildCoff({
+    sections: [{ name: '.text$mn', data: code, relocs: [{ offset: 5, symbolIndex: 1, type: 0x14 }, { offset: 10, symbolIndex: 2, type: 0x06 }] }],
+    symbols: [{ name: '?Update@Player@@QAEXXZ', section: 1, type: 0x20 }, { name: '?Callee@@YAXXZ', section: 0, type: 0x20 },
+      label ? { name: '$LN7@Update', section: 1, value: label, storageClass: 6 } : { name: '?g_val@@3HA', section: 0 }],
+  }));
+  const f = fixture();
+  if (label) f.pe.writeUInt32LE(FN_ADDR + 13, f.pe.indexOf(Buffer.from('558bec', 'hex')) + 9);
+  const syms = symbols([{ id: 'fn_00003', kind: 'function', addr: CALLEE_ADDR + 0x20, size: 1 }]);
+  const ids = new Map([['?Callee@@YAXXZ', callee], ['?g_val@@3HA', 'gl_00001']]);
+  return compareFunction({ fn: obj.functions()[0], addr: FN_ADDR, origSize: 15, pe: new PEImage(f.pe), resolve: (name) => ids.get(name) ?? null, symbols: syms });
+}
+
+test('a function of another size has its references checked where the original has that code', () => {
+  // Read at our offsets, the call's field would be the original's `00 00 a1 00`: a wrong reference.
+  const shifted = shiftedCase();
+  assert.equal(shifted.status, STATUS.MISMATCH);
+  assert.deepEqual(shifted.size, { ours: 16, original: 15 });
+  assert.deepEqual(shifted.relocations, [], 'the call and the global after the extra instruction reach the same targets');
+  assert.equal(shifted.score, Math.round((2 * 15 / 31) * 10000) / 10000, 'every byte of the original is there');
+
+  const wrong = shiftedCase({ callee: 'fn_00003' });
+  assert.equal(wrong.relocations.length, 1, 'only the reference that is wrong');
+  assert.equal(wrong.relocations[0].offset, 5);
+  assert.match(wrong.relocations[0].reason, /references fn_00003 \(0x00401120\) but original references 0x00401100/);
+  assert.ok(wrong.score < shifted.score);
+
+  // A switch table's entry: our `pop ebp` at +14 is the original's at +13.
+  assert.deepEqual(shiftedCase({ label: 14 }).relocations, []);
+  assert.match(shiftedCase({ label: 15 }).relocations[0].reason, /refers to \+0xf of the function \(0x0040100e\) but original references 0x0040100d/);
+});
+
+test('alignBytes maps each byte to the original byte it stands for', () => {
+  const none = new Uint8Array(8);
+  assert.deepEqual([...alignBytes(Buffer.from('abXcd'), none, Buffer.from('abcd'))], [0, 1, -1, 2, 3]);
+  assert.deepEqual([...alignBytes(Buffer.from('acd'), none, Buffer.from('abcd'))], [0, 2, 3]);
+  assert.deepEqual([...alignBytes(Buffer.from('a\0\0d'), Uint8Array.from([0, 1, 1, 0]), Buffer.from('xabcd'))], [1, 2, 3, 4], 'a relocated field stands for any bytes');
+  assert.deepEqual([...alignBytes(Buffer.alloc(0), none, Buffer.from('ab'))], []);
 });
 
 test('unknown original size retains provisional status but has no byte count', () => {

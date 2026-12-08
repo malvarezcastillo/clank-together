@@ -32,8 +32,11 @@ export function relocOnly(f) {
   return bad.length > 0 && bad.every((r) => r.reason === NO_BASE_RELOC);
 }
 
-// Above this size the similarity score (only a hint for size-mismatched functions) is per-offset.
+// Above this size the similarity score (only a hint for functions too different to line up) is per-offset.
 const MAX_LCS = 2048;
+// Edits (bytes only one side has) up to which a function of another size is lined up with the
+// original; the search keeps up to MAX_EDITS² positions.
+const MAX_EDITS = 3072;
 const MAX_DIFF_REGIONS = 24;
 
 /**
@@ -420,39 +423,80 @@ export function compareFunction({ fn, addr, origSize, pe, resolve, symbols, proc
     else if (!addend && target.kind === 'global') boundData = true;
   };
 
+  const sameLength = !origSize || origSize === ours.length;
+  for (const r of fn.relocs) for (let k = 0; k < r.width && r.offset + k < compareLen; k++) masked[r.offset + k] = 1;
+  // A function of another size has its code at other offsets than the original: each reference is
+  // read where the original has the same code, not at our offset (which is the middle of some
+  // other instruction once a single byte was added or dropped before it).
+  const lineup = sameLength ? null : alignBytes(ours, masked, orig.subarray(0, origSize));
+  // The original's offset of a field of ours: all of it, and the byte before it (its opcode or
+  // ModRM), must be the same run of code; -1 when the original has no such place.
+  const inImage = (va) => {
+    try {
+      return !!pe.sectionForVa(va);
+    } catch {
+      return false;
+    }
+  };
+  const originalOffset = (offset, width) => {
+    if (sameLength) return offset;
+    const to = lineup ? lineup[offset] : -1;
+    if (to < 0) return -1;
+    for (let k = 1; k < width; k++) if (lineup[offset + k] !== to + k) return -1;
+    if (offset > 0 && !masked[offset - 1] && lineup[offset - 1] !== to - 1) return -1;
+    return to;
+  };
+  // References in code the original does not have: nothing to check them against. They are part
+  // of what the score counts as different, not wrong references.
+  const unlined = [];
+
   for (const r of fn.relocs) {
-    for (let k = 0; k < r.width && r.offset + k < compareLen; k++) masked[r.offset + k] = 1;
     if (r.kind === 'other' || (r.kind === 'secrel' && tlsBase === null) || r.offset + r.width > compareLen) continue;
 
     const symName = r.symbol?.name ?? '?';
     const id = resolve(symName);
     const target = id ? symbols.get(id) : null;
     const addend = r.width === 8 ? Number(ours.readBigInt64LE(r.offset)) : ours.readInt32LE(r.offset);
+    const origAt = originalOffset(r.offset, r.width);
+    let lined = origAt >= 0;
     let actual = null;
     let ok = true;
     let reason = null;
 
-    if (r.kind === 'abs') {
-      if (!absByValue && !baseRelocs.has(addr + r.offset)) {
+    if (!lined) {
+      // Judged by the score alone.
+    } else if (r.kind === 'abs') {
+      const value = r.width === 8 ? Number(orig.readBigUInt64LE(origAt)) : orig.readUInt32LE(origAt);
+      if (!absByValue && !baseRelocs.has(addr + origAt)) {
         ok = false;
         reason = NO_BASE_RELOC;
-      }
-      const value = r.width === 8 ? Number(orig.readBigUInt64LE(r.offset)) : orig.readUInt32LE(r.offset);
+        // Lined up by its surrounding bytes only: other code of the original, not this pointer.
+        if (!sameLength) lined = false;
+      } else if (!sameLength && absByValue && !inImage(value)) lined = false;
       actual = wrap(value - addend);
     } else if (r.kind === 'rva') {
-      actual = wrap(pe.imageBase + orig.readUInt32LE(r.offset) - addend);
+      actual = wrap(pe.imageBase + orig.readUInt32LE(origAt) - addend);
+      if (!sameLength && !inImage(actual + addend)) lined = false;
     } else if (r.kind === 'secrel') {
-      actual = wrap(tlsBase + orig.readUInt32LE(r.offset) - addend);
+      actual = wrap(tlsBase + orig.readUInt32LE(origAt) - addend);
     } else {
       // rel: value = target + addend - (field end + bias)
-      actual = wrap(addr + r.offset + 4 + r.bias + orig.readInt32LE(r.offset) - addend);
+      actual = wrap(addr + origAt + 4 + r.bias + orig.readInt32LE(origAt) - addend);
+      if (!sameLength && !inImage(wrap(actual + addend))) lined = false;
+    }
+    if (!lined) {
+      unlined.push(r);
+      ok = true;
+      reason = null;
     }
 
     // Constants (string literals, float/SIMD constants) defined in our object are checked by content.
     const literal = ok ? literalOf?.(r.symbol) : null;
     if (literal) {
-      const res = compareLiteral(literal, actual, pe, symName);
-      relocResults.push({ offset: r.offset, symbol: symName, id: null, ok: res.ok, unresolved: false, actual, reason: res.reason, literal: true });
+      if (lined) {
+        const res = compareLiteral(literal, actual, pe, symName);
+        relocResults.push({ offset: r.offset, symbol: symName, id: null, ok: res.ok, unresolved: false, actual, reason: res.reason, literal: true });
+      }
       // A constant has no address of its own: what the code reaches is its content. A small one
       // keeps its bytes, so a name bound to an address where the original holds the same bytes
       // counts as the same code (maintenance sameConstantBytes).
@@ -466,13 +510,17 @@ export function compareFunction({ fn, addr, origSize, pe, resolve, symbols, proc
     const label = r.symbol;
     if (ok && !target && label && symName.startsWith('$') && label.section === fn.section && label.value >= fn.offset && label.value < fn.offset + ours.length) {
       const at = label.value - fn.offset;
-      const same = actual === wrap(addr + at);
-      relocResults.push({ offset: r.offset, symbol: symName, id: null, ok: same, unresolved: false, actual, reason: same ? null : `refers to +0x${at.toString(16)} of the function (0x${hex(wrap(addr + at))}) but original references 0x${hex(actual)}` });
+      // The same place in the original's function: where that code is there. A label in code the
+      // original does not have is, like such a reference, left to the score.
+      const there = sameLength ? at : lineup ? lineup[at] : -1;
+      const same = actual === wrap(addr + there);
+      if (lined && there < 0) unlined.push(r);
+      else if (lined) relocResults.push({ offset: r.offset, symbol: symName, id: null, ok: same, unresolved: false, actual, reason: same ? null : `refers to +0x${at.toString(16)} of the function (0x${hex(wrap(addr + there))}) but original references 0x${hex(actual)}` });
       note(r, symName, target, addend);
       continue;
     }
 
-    if (eh && ok && symName === `__ehhandler$${fn.name}` && (target?.addr == null || target.addr === actual)) {
+    if (eh && ok && lined && symName === `__ehhandler$${fn.name}` && (target?.addr == null || target.addr === actual)) {
       let missing;
       const proof = origSize === ours.length && r.kind === 'abs' && addend === 0
         ? compareX86Handler(eh, fn, r.symbol, actual, addr, reason => { missing = reason; }) : null;
@@ -495,6 +543,10 @@ export function compareFunction({ fn, addr, origSize, pe, resolve, symbols, proc
       }
     }
 
+    if (!lined) {
+      note(r, symName, target, addend);
+      continue;
+    }
     if (ok && target && target.addr != null) {
       // The symbol can name the thunk while the original CALL goes straight to its body.
       // This equivalence does not apply to an address-taken function (pointer identity).
@@ -521,7 +573,6 @@ export function compareFunction({ fn, addr, origSize, pe, resolve, symbols, proc
     if (constant) constants.push({ index: effective.length - 1, bytes: bytesKey(constant), named: true, prefixes: constantPrefixes(constant) });
   }
 
-  const sameLength = !origSize || origSize === ours.length;
   // Relocated fields only, before line numbers are masked against the original (effectiveHash).
   const relocMasked = Uint8Array.from(masked);
   if (sameLength && proc) maskLineNumbers({ ours, orig, masked, proc });
@@ -543,6 +594,14 @@ export function compareFunction({ fn, addr, origSize, pe, resolve, symbols, proc
   let score;
   if (sameLength) {
     score = (matched + (relocResults.length - badRelocs.length) * 4) / Math.max(1, considered + relocBytes);
+  } else if (lineup) {
+    // Bytes the original has too, in order; a reference counts when it reaches the same target.
+    const wrong = new Uint8Array(ours.length);
+    for (const r of unlined) wrong.fill(1, r.offset, r.offset + r.width);
+    for (const r of badRelocs) wrong.fill(1, r.offset, r.offset + 4);
+    let same = 0;
+    for (let i = 0; i < ours.length; i++) if (lineup[i] >= 0 && !wrong[i]) same++;
+    score = (2 * same) / (ours.length + origSize);
   } else {
     score = lcsRatio(maskBytes(ours, masked), maskBytes(orig.subarray(0, origSize), masked));
   }
@@ -761,6 +820,52 @@ function sameBytes(a, b, delta, nested = null) {
     i = field + 3;
   }
   return true;
+}
+
+/**
+ * Lines up our bytes with the original's (Myers' shortest edit script): for each byte of `a`, the
+ * offset in `b` of the byte it stands for, or -1 for a byte only we have. A `wild` byte (a
+ * relocated field, zero in the object) stands for whatever the original has there. Null when the
+ * two differ by more than MAX_EDITS bytes.
+ */
+export function alignBytes(a, wild, b) {
+  const n = a.length;
+  const m = b.length;
+  const max = Math.min(n + m, MAX_EDITS);
+  const v = new Int32Array(2 * max + 3);
+  const mid = max + 1;
+  const rounds = [];
+  let edits = -1;
+  for (let d = 0; d <= max && edits < 0; d++) {
+    for (let k = -d; k <= d; k += 2) {
+      let x = k === -d || (k !== d && v[mid + k - 1] < v[mid + k + 1]) ? v[mid + k + 1] : v[mid + k - 1] + 1;
+      let y = x - k;
+      while (x < n && y < m && (wild[x] || a[x] === b[y])) x++, y++;
+      v[mid + k] = x;
+      if (x >= n && y >= m) {
+        edits = d;
+        break;
+      }
+    }
+    if (edits < 0) rounds.push(v.slice(mid - d, mid + d + 1));
+  }
+  if (edits < 0) return null;
+  const map = new Int32Array(n).fill(-1);
+  let x = n;
+  let y = m;
+  for (let d = edits; d > 0; d--) {
+    const before = rounds[d - 1];
+    const at = (k) => before[k + d - 1];
+    const k = x - y;
+    const from = k === -d || (k !== d && at(k - 1) < at(k + 1)) ? k + 1 : k - 1;
+    const fromX = at(from);
+    const fromY = fromX - from;
+    while (x > fromX && y > fromY) map[--x] = --y;
+    x = fromX;
+    y = fromY;
+  }
+  while (x > 0 && y > 0) map[--x] = --y;
+  return map;
 }
 
 /** Similarity ratio based on the longest common subsequence, like difflib. */
