@@ -849,7 +849,7 @@ export function createApp(ctx) {
       // Only the fields a public feed needs, never notes or code.
       const pick = (type, d) => {
         if (type === 'submit') return { functions: d.tasks };
-        if (type === 'merged') return { functions: d.functions, commit: String(d.commit ?? '').slice(0, 10) };
+        if (type === 'merged') return { functions: d.functions, confirmed: d.confirmed, commit: String(d.commit ?? '').slice(0, 10) };
         if (type === 'region_claim') return { key: d.key, kind: d.kind, functions: d.leased, shared: d.shared };
         if (type === 'game_win') return { game: d.game, bet: d.bet, payout: d.payout };
         if (type === 'no_decompile_claim') return { functions: d.functions };

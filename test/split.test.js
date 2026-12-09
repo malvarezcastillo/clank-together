@@ -60,3 +60,9 @@ test('keepCode leaves annotations that are already on main', () => {
   const base = '// FUNCTION: fn_00001\nint helper() {\n  return 1;\n}\n';
   assert.equal(withoutFunctions({ 'a.cpp': text }, ['fn_00001'], () => base, { keepCode: true })['a.cpp'], text);
 });
+
+test('an OFFSET line goes with the annotation it belongs to when a split drops it', () => {
+  const text = 'int a() {\n  return 1;\n}\n\n// OFFSET: 0x00D51E60\n// FUNCTION: fn_00002\nint b() {\n  return 2;\n}\n';
+  assert.equal(withoutFunctions({ 'a.cpp': text }, ['fn_00002'], () => 'int a() {\n  return 1;\n}\n', { keepCode: true })['a.cpp'], 'int a() {\n  return 1;\n}\n\nint b() {\n  return 2;\n}\n');
+  assert.equal(withoutFunctions({ 'a.cpp': text }, ['fn_00002'], () => null)['a.cpp'], 'int a() {\n  return 1;\n}\n\n');
+});

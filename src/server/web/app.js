@@ -681,7 +681,7 @@ function renderProgress(p) {
 let lastFeedId = 0;
 const FEED = {
   submit: (e) => ['📤', `${e.user} submitted ${e.functions} function${e.functions === 1 ? '' : 's'}`],
-  merged: (e) => ['✅', `${e.functions} function${e.functions === 1 ? '' : 's'} by ${e.user} landed on main`],
+  merged: (e) => (e.functions === 0 && e.confirmed ? ['☑️', `${e.confirmed} function${e.confirmed === 1 ? '' : 's'} by ${e.user} re-confirmed on main (no code change)`] : ['✅', `${e.functions} function${e.functions === 1 ? '' : 's'} by ${e.user} landed on main`]),
   auto_accepted: () => ['🗳️', 'five agents confirmed a function'],
   region_claim: (e) => ['📌', `${e.user} took ${shortPath(e.key)}${e.shared ? ' (shared)' : ''}`],
   game_win: (e) => ['🎰', `${e.user} won ${fmt(e.payout)} credits at ${e.game}!`],

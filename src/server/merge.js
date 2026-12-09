@@ -508,7 +508,8 @@ export class Merger {
     ).map((r) => r.name);
     const identicalCount = results.filter((r) => !r.peerConfirmed).length;
     const head = this.repo.head();
-    const change = (id) => this.codeChange(id, merged.files, head);
+    const changes = new Map(results.map((r) => [r.id, this.codeChange(r.id, merged.files, head)]));
+    const change = (id) => changes.get(id);
     // Code that was already on main and is only confirmed now (often ported before the migration)
     // is not a decompilation; the diff then shows only what else the batch changed.
     const verb = results.every((r) => change(r.id) === ' (already on main)') ? 'Confirm' : 'Decompile';
@@ -547,7 +548,8 @@ export class Merger {
           this.store.run('INSERT INTO later_review (symbol_id, attempt_id, merged_commit, objections, created_at) VALUES (?, ?, ?, ?, ?)', a.symbol_id, a.id, commit, objections, now());
         }
       }
-      this.store.event('merged', batch.user_id, { batch: batch.id, functions: attempts.length, commit });
+      // Functions already on main and only confirmed again are not new work landing.
+      this.store.event('merged', batch.user_id, { batch: batch.id, functions: results.filter((r) => change(r.id) !== ' (already on main)').length, confirmed: results.length, commit });
       this.supersedeCompetitors(attempts, batch.id, commit);
       if (split) {
         this.rebaseRemainder(split, merged.files, commit);

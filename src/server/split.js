@@ -31,12 +31,16 @@ export function functionRegions(text) {
     // A definition runs to its closing brace; an annotated declaration to its semicolon.
     const end = bodyEnd(lines, g.targetLine - 1) ?? declarationEnd(lines, g.targetLine - 1);
     if (end === null) return null;
+    // The OFFSET line above an ID belongs to it: it goes wherever the ID goes.
+    for (const [id, i] of g.lines) g.lines.set(id, i > 0 && OFFSET_RE.test(lines[i - 1]) ? [i - 1, i] : [i]);
+    while (g.start > 0 && OFFSET_RE.test(lines[g.start - 1])) g.start--;
     const region = { start: g.start, end, ids: g.ids, lines: g.lines };
     for (const id of g.ids) out.set(id, region);
   }
   return out;
 }
 
+const OFFSET_RE = /^\s*\/\/\s*OFFSET\s*:/;
 // Index of the line after the one that ends a declaration (its semicolon) starting at `from`.
 function declarationEnd(lines, from) {
   for (let i = from; i < Math.min(lines.length, from + 20); i++) if (lines[i].replace(/\/\/.*$/, '').includes(';')) return i + 1;
@@ -98,7 +102,7 @@ export function withoutFunctions(files, ids, baseText, { keepCode = false } = {}
       // the submission added are taken out.
       const base = baseText(file);
       const onMain = new Set(base === null ? [] : [...(functionRegions(base) ?? new Map()).keys()]);
-      const drop = mine.flatMap((r) => r.ids.filter((id) => pending.has(id) && !onMain.has(id)).map((id) => r.lines.get(id))).sort((a, b) => b - a);
+      const drop = mine.flatMap((r) => r.ids.filter((id) => pending.has(id) && !onMain.has(id)).flatMap((id) => r.lines.get(id))).sort((a, b) => b - a);
       const lines = text.split('\n');
       for (const i of drop) lines.splice(i, 1);
       out[file] = lines.join('\n');
@@ -114,7 +118,7 @@ export function withoutFunctions(files, ids, baseText, { keepCode = false } = {}
       // One body annotated for several functions (identical copies in the binary), some of them
       // pending: the body stays for the others, only the pending ones' annotation lines go.
       if (r.ids.some((id) => !pending.has(id))) {
-        const drop = r.ids.filter((id) => pending.has(id)).map((id) => r.lines.get(id)).sort((a, b) => b - a);
+        const drop = r.ids.filter((id) => pending.has(id)).flatMap((id) => r.lines.get(id)).sort((a, b) => b - a);
         for (const i of drop) lines.splice(i, 1);
         continue;
       }
