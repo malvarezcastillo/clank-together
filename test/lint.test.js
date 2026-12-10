@@ -95,6 +95,18 @@ test('banned constructs and paths are rejected', () => {
   assert.ok(lintSubmission({}, allowed).length > 0, 'empty');
 });
 
+test('invisible characters a submission adds are rejected, those on main stay', () => {
+  for (const ch of ['\uFEFF', '\u200B', '\u202E', '\u2066', '\u00A0', '\u3164', '\u{E0041}', '\x0C']) {
+    const errors = lintSubmission({ 'src/player.cpp': `int x;\nint ${ch}y;\n` }, allowed);
+    assert.ok(errors.some((e) => /invisible character/.test(e.message) && e.line === 2), JSON.stringify(ch));
+  }
+  assert.match(lintSubmission({ 'src/player.cpp': '\uFEFF#include <algorithm>\n' }, allowed)[0].message, /U\+FEFF \(byte order mark/);
+  assert.deepEqual(lintSubmission({ 'src/player.cpp': 'const char* s = "\uC548\uB155";\n\tint x;\r\n' }, allowed), [], 'Korean text, tab and CRLF are visible');
+  const base = '\uFEFF// upstream\nint x;\n';
+  assert.deepEqual(lintSubmission({ 'src/player.cpp': base + 'int y;\n' }, { ...allowed, baseText: () => base }), [], 'a BOM main already has');
+  assert.equal(lintSubmission({ 'src/player.cpp': base + 'int \u200By;\n' }, { ...allowed, baseText: () => base }).length, 1);
+});
+
 // Both compile with the pinned MSVC and reached the compiler unseen: the apostrophes of two numbers
 // read as one character literal, and the quote inside a raw string as its end, with the banned
 // code between them taken for literal text. The /P output keeps both spellings, so the second

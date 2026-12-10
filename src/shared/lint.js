@@ -281,6 +281,33 @@ export function externTemplateErrors(file, text, preludeDir, baseText) {
   return errors;
 }
 
+// Characters a reader cannot see: format characters (byte order mark, zero-width spaces and joiners,
+// bidi overrides, tag characters), control characters other than tab/LF/CR, line and paragraph
+// separators, non-ASCII spaces, variation selectors and Hangul fillers. They change no compiled code
+// that matters to a match but hide text from reviewers (Trojan Source) or slip into diffs unnoticed
+// (an editor-saved BOM).
+const INVISIBLE_RE = /[\p{Cf}\p{Zl}\p{Zp}\u0000-\u0008\u000B\u000C\u000E-\u001F\u007F-\u00A0\u1680\u2000-\u200A\u202F\u205F\u3000\u034F\u115F\u1160\u17B4\u17B5\u180B-\u180F\u2800\u3164\uFFA0\uFE00-\uFE0F\u{E0100}-\u{E01EF}]/gu;
+
+/**
+ * Invisible characters a submitted file adds over its text on main (each occurrence on main may
+ * stay once, so vendored upstream files keep theirs).
+ */
+export function invisibleCharErrors(file, text, baseText) {
+  const left = new Map();
+  for (const [c] of (baseText ?? '').matchAll(INVISIBLE_RE)) left.set(c, (left.get(c) ?? 0) + 1);
+  const errors = [];
+  for (const m of text.matchAll(INVISIBLE_RE)) {
+    const k = left.get(m[0]) ?? 0;
+    if (k > 0) {
+      left.set(m[0], k - 1);
+      continue;
+    }
+    const code = m[0].codePointAt(0).toString(16).toUpperCase().padStart(4, '0');
+    errors.push({ file, line: lineOf(text, m.index), message: `invisible character U+${code}${code === 'FEFF' ? ' (byte order mark; save the file as UTF-8 without BOM)' : ''} is not allowed; remove it` });
+  }
+  return errors;
+}
+
 /**
  * Checks a submission's shape and content.
  * @param {Record<string,string>} files   path -> content
@@ -331,6 +358,7 @@ export function lintSubmission(files, { allowedPaths, limits = {}, allowedPragma
     const base = baseSize(n) ?? (moved.has(n) ? baseSize(moved.get(n)) : null) ?? 0;
     total += Math.max(0, bytes - base);
     if (content.includes('\0')) errors.push({ file: n, message: 'file contains NUL bytes' });
+    errors.push(...invisibleCharErrors(n, content, baseText?.(n) ?? (moved.has(n) ? baseText?.(moved.get(n)) : null)));
     const known = baseText ? initializerKeys(baseText(n) ?? (moved.has(n) ? baseText(moved.get(n)) : null)) : null;
     errors.push(...lintSource(n, content, { allowedPragmas, allowedAsm, maxInitializerNumbers: L.maxInitializerNumbers, knownInitializers: known }));
     errors.push(...externTemplateErrors(n, content, unitPrelude, baseText));
