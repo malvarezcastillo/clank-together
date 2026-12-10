@@ -6,6 +6,7 @@ import path from 'node:path';
 import { execFileSync } from 'node:child_process';
 import { Repo } from '../src/server/git.js';
 import { sourceIncluders } from '../src/server/includers.js';
+import { Verifier } from '../src/server/verify.js';
 
 function fixture() {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'td-includers-'));
@@ -49,6 +50,18 @@ test('include cycles, submitted overrides and head changes preserve transitive d
     repo.commitFiles({ 'src/left.h': '#include "right.h"\n' }, 'remove target include', 'test <test@example.invalid>');
     assert.deepEqual(sourceIncluders(repo, project, ['src/target.h']), [], 'a new commit invalidates cached source content');
     assert.deepEqual(sourceIncluders(repo, project, ['src/new.h'], { 'src/a.cpp': '#include "new.h"\n', 'src/new.h': 'int next();\n' }), ['src/a.cpp']);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('a recorded includer the build no longer lists is not an includer', () => {
+  const { dir, repo, project } = fixture();
+  try {
+    const deps = [{ unit: 'src/a.cpp' }, { unit: 'src/gone.cpp' }];
+    const store = { all: (_sql, header) => (header === 'src/target.h' ? deps : []) };
+    const verifier = new Verifier({ store, repo, config: { dataDir: dir }, project, log: { info() {} } });
+    assert.deepEqual(verifier.includersOf(['src/target.h']), ['src/a.cpp', 'src/b.cpp']);
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });
   }
