@@ -1,0 +1,5 @@
+services:
+  web:
+    image: rodecomp/server:main-619cd6c
+  worker:
+    image: rodecomp/server:main-619cd6c
