@@ -204,4 +204,9 @@ test('the ledger puts every byte of the original in exactly one class', () => {
   const text = plain.sections.find((s) => s.name === '.text').classes;
   assert.deepEqual([text.proven, text.matched, text.copied], [0, 3, 4]);
   assert.deepEqual(plain.copied, { dump: 0x200, patch: 4, headers: f.pe.length - 3 * 0x200 });
+
+  // A function that is only matched proves nothing it reaches, even pieces that agreed.
+  const unsure = ledger({ pe, symbols: syms, functions: [{ ...fn, reach: { ...reach, verdict: REACH.UNKNOWN } }] });
+  const rdata = unsure.sections.find((s) => s.name === '.rdata').classes;
+  assert.deepEqual([rdata.proven, rdata.open], [0, 0x200]);
 });

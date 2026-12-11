@@ -167,14 +167,12 @@ export function reachOf({ obj, fn, addr, pe, resolve, qualify = (n) => n, symbol
     const to = `${where} -> ${name}`;
     const literal = obj.literal(sym);
     if (literal) {
-      // The function's own constants agreed, or it would not be here.
-      if (top) return void ranges.push([actual, literal.length]);
       const res = compareLiteral(literal, actual, pe, name);
-      if (!res.ok) report('differs', to, res.reason);
-      else {
+      if (res.ok) {
         ranges.push([actual, literal.length]);
-        trace?.pieces.push({ addr: actual, len: literal.length, what: to });
-      }
+        if (!top) trace?.pieces.push({ addr: actual, len: literal.length, what: to });
+      } else if (!top) report('differs', to, res.reason);
+      // The function's own constants are compareFunction's to report.
       return;
     }
     const id = resolve(qualify(name));

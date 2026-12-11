@@ -59,8 +59,10 @@ export function ledger({ pe, manifest = {}, symbols, functions }) {
     const size = f.size?.original ?? f.size?.ours ?? 0;
     if (f.status === 'mismatch') paint(addr, size, 'differs');
     else if (f.status === 'exact' || f.status === 'match_unresolved') {
-      paint(addr, size, f.reach?.verdict === 'verified' ? 'proven' : 'matched');
-      for (const [va, length] of f.reach?.ranges ?? []) paint(va, length, 'proven');
+      const verified = f.reach?.verdict === 'verified';
+      paint(addr, size, verified ? 'proven' : 'matched');
+      // What it reaches is proven only with the function: a matched function proves nothing.
+      if (verified) for (const [va, length] of f.reach.ranges ?? []) paint(va, length, 'proven');
     }
   }
   // int3 runs that nothing else claimed, in code.
